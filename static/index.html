@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#f6f7f4">
   <title>Almacén de movimientos</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/inventory.css">
   <link rel="stylesheet" href="/history.css">
   <link rel="stylesheet" href="/status.css">
 </head>
@@ -25,20 +26,25 @@
     <section class="summary-grid" aria-label="Resumen">
       <article class="summary-card"><span class="summary-label">ARTÍCULOS</span><strong id="item-count">—</strong><span class="summary-note">en el almacén</span></article>
       <article class="summary-card"><span class="summary-label">MOVIMIENTOS</span><strong id="event-count">—</strong><span class="summary-note">eventos registrados</span></article>
+      <article class="summary-card difference-card" id="difference-card"><span class="summary-label">DIFERENCIAS</span><strong id="difference-count">—</strong><span class="summary-note" id="difference-note">artículos con stock distinto</span></article>
       <article class="summary-card accent-card" id="projection-card"><span class="summary-label">PROYECCIÓN</span><strong id="projection-status">Comprobando…</strong><span class="summary-note" id="projection-note">saldo comparado con el registro</span></article>
     </section>
+    <aside class="projection-warning" id="projection-warning" role="status" hidden>
+      <span id="projection-warning-text"></span>
+      <button class="button button-quiet" id="projection-repair" type="button">Reconstruir proyección →</button>
+    </aside>
 
     <section class="workspace">
       <div class="section-heading">
         <div><div class="eyebrow">01 / INVENTARIO</div><h2>Artículos</h2></div>
-        <button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button>
+        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><a class="button button-quiet" href="/api/items/export.csv">Exportar comparación CSV</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
       </div>
 
       <div class="comparison-labels"><span>REFERENCIA CRUD <small>stock editable</small></span><span class="versus">↔</span><span>REGISTRO DE EVENTOS <small>stock derivado</small></span></div>
       <div class="inventory-table-wrap">
         <table class="inventory-table">
-          <thead><tr><th>ARTÍCULO</th><th>CÓDIGO</th><th>CRUD <span class="th-hint">editable</span></th><th>EVENTOS <span class="th-hint">reconstruido</span></th><th>VERSIÓN</th><th></th></tr></thead>
-          <tbody id="inventory-body"><tr><td colspan="6" class="empty">Cargando inventario…</td></tr></tbody>
+          <thead><tr><th>ARTÍCULO</th><th>CÓDIGO</th><th>CRUD <span class="th-hint">editable</span></th><th>EVENTOS <span class="th-hint">reconstruido</span></th><th>DIFERENCIA <span class="th-hint">CRUD − eventos</span></th><th>VERSIÓN</th><th></th></tr></thead>
+          <tbody id="inventory-body"><tr><td colspan="7" class="empty">Cargando inventario…</td></tr></tbody>
         </table>
       </div>
       <div class="table-foot"><span><i class="dot dot-sand"></i> CRUD: el valor se sobrescribe</span><span><i class="dot dot-green"></i> Eventos: cada cambio queda registrado</span><button class="text-button" id="rebuild-button">↻ Reconstruir proyección</button></div>
@@ -68,7 +74,7 @@
       </div>
     </section>
 
-    <section class="section-heading history-heading"><div><div class="eyebrow">04 / HISTORIAL</div><h2>Últimos movimientos</h2></div><div class="history-tools"><a class="button button-quiet" id="export-csv" href="/api/events/export.csv">Exportar CSV ↓</a><label class="filter-label">FILTRAR<select id="history-filter"><option value="">Todos los artículos</option></select></label></div></section>
+    <section class="section-heading history-heading"><div><div class="eyebrow">04 / HISTORIAL</div><h2>Últimos movimientos</h2><p id="history-result-count" class="history-result-count" aria-live="polite"></p></div><div class="history-tools"><a class="button button-quiet" id="export-csv" href="/api/events/export.csv">Exportar CSV ↓</a><label class="filter-label">ARTÍCULO<select id="history-filter"><option value="">Todos</option></select></label><label class="filter-label">TIPO<select id="event-type-filter"><option value="">Todos</option><option value="RECEIPT">Entradas</option><option value="CONSUMPTION">Consumos</option><option value="ADJUSTMENT">Ajustes</option></select></label><label class="filter-label date-label">DESDE UTC<input id="history-from" type="date"></label><label class="filter-label date-label">HASTA UTC<input id="history-to" type="date"></label><label class="filter-label search-label">BUSCAR<input id="history-search" type="search" maxlength="120" placeholder="Código, artículo, motivo o UUID"></label><button class="button button-quiet" id="clear-history-filters" type="button" hidden>Limpiar filtros</button></div></section>
     <section class="history-list" id="history-list"><div class="empty">Todavía no hay movimientos.</div></section>
     <div class="history-pagination"><button class="button button-quiet" id="history-more" hidden>Ver movimientos anteriores</button></div>
 
