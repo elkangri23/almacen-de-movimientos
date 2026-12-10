@@ -29,9 +29,11 @@ Una consulta del stock actual es directa en ambos modelos: se lee `crud_stock` o
 
 La tabla de inventario muestra `CRUD − eventos` por artículo. Un valor positivo indica que el CRUD muestra más unidades; uno negativo indica que la proyección de eventos muestra más.
 
+La ubicación y el mínimo de stock son metadatos del artículo y no cambian ninguno de los dos stocks. La ubicación se muestra en el catálogo, se puede buscar y se incluye en el CSV. El aviso de reposición se calcula sobre la proyección de eventos: se activa cuando el mínimo es mayor que cero y las unidades disponibles están por debajo de ese valor. La acción de reposición prepara una entrada hasta el mínimo, que el usuario puede revisar antes de guardarla.
+
 La proyección evita reproducir todo el historial en cada lectura. Si se pierde o se daña, `POST /api/projection/rebuild` la regenera. Para un inventario pequeño, SQLite y una única transacción mantienen el ejercicio simple y consistente.
 
-La tarjeta **Proyección** compara el stock y la versión guardados con los valores obtenidos al sumar el registro. `GET /api/projection/status` permite hacer esa auditoría sin modificar datos; si detecta diferencias, la interfaz indica los artículos afectados y permite reconstruir la proyección desde el aviso.
+La tarjeta **Proyección** compara el stock y la última versión guardados con los valores obtenidos al sumar el registro. También comprueba que las versiones sigan el orden del historial y no tengan huecos. `GET /api/projection/status` permite hacer esa auditoría sin modificar datos. La interfaz permite reconstruir cuando la diferencia está en la proyección; si detecta un problema en la secuencia inmutable, lo señala y aclara que reconstruir la proyección no puede modificar esos eventos.
 
 El historial de la interfaz muestra el saldo anterior y posterior a cada evento y permite cargar páginas anteriores. La API calcula esos saldos desde el registro completo de eventos, incluso al filtrar por artículo o tipo; los movimientos ocultos siguen contando en el saldo. No depende de la proyección, así la secuencia sigue siendo correcta aunque la auditoría detecte una proyección desincronizada.
 

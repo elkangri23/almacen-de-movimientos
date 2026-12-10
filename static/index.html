@@ -28,6 +28,7 @@
       <article class="summary-card"><span class="summary-label">MOVIMIENTOS</span><strong id="event-count">—</strong><span class="summary-note">eventos registrados</span></article>
       <article class="summary-card difference-card" id="difference-card"><span class="summary-label">DIFERENCIAS</span><strong id="difference-count">—</strong><span class="summary-note" id="difference-note">artículos con stock distinto</span></article>
       <article class="summary-card accent-card" id="projection-card"><span class="summary-label">PROYECCIÓN</span><strong id="projection-status">Comprobando…</strong><span class="summary-note" id="projection-note">saldo comparado con el registro</span></article>
+      <article class="summary-card low-stock-card" id="low-stock-card"><span class="summary-label">STOCK BAJO</span><strong id="low-stock-count">—</strong><span class="summary-note" id="low-stock-note">artículos bajo el mínimo</span></article>
     </section>
     <aside class="projection-warning" id="projection-warning" role="status" hidden>
       <span id="projection-warning-text"></span>
@@ -37,14 +38,20 @@
     <section class="workspace">
       <div class="section-heading">
         <div><div class="eyebrow">01 / INVENTARIO</div><h2>Artículos</h2></div>
-        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><a class="button button-quiet" href="/api/items/export.csv">Exportar comparación CSV</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
+        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
+      </div>
+      <div class="inventory-filters">
+        <label class="inventory-search-label">BUSCAR<input id="inventory-search" type="search" maxlength="120" placeholder="Nombre, código o ubicación" aria-label="Buscar artículos por nombre, código o ubicación"></label>
+        <label class="inventory-differences-label"><input id="inventory-differences-only" type="checkbox"> Solo con diferencias</label>
+        <label class="inventory-differences-label"><input id="inventory-low-stock-only" type="checkbox"> Solo stock bajo</label>
+        <span id="inventory-result-count" class="inventory-result-count" aria-live="polite"></span>
       </div>
 
       <div class="comparison-labels"><span>REFERENCIA CRUD <small>stock editable</small></span><span class="versus">↔</span><span>REGISTRO DE EVENTOS <small>stock derivado</small></span></div>
       <div class="inventory-table-wrap">
         <table class="inventory-table">
-          <thead><tr><th>ARTÍCULO</th><th>CÓDIGO</th><th>CRUD <span class="th-hint">editable</span></th><th>EVENTOS <span class="th-hint">reconstruido</span></th><th>DIFERENCIA <span class="th-hint">CRUD − eventos</span></th><th>VERSIÓN</th><th></th></tr></thead>
-          <tbody id="inventory-body"><tr><td colspan="7" class="empty">Cargando inventario…</td></tr></tbody>
+          <thead><tr><th>ARTÍCULO</th><th>CÓDIGO</th><th>UBICACIÓN <span class="th-hint">editable</span></th><th>CRUD <span class="th-hint">editable</span></th><th>EVENTOS <span class="th-hint">reconstruido</span></th><th>MÍNIMO <span class="th-hint">editable</span></th><th>DIFERENCIA <span class="th-hint">CRUD − eventos</span></th><th>VERSIÓN</th><th></th></tr></thead>
+          <tbody id="inventory-body"><tr><td colspan="9" class="empty">Cargando inventario…</td></tr></tbody>
         </table>
       </div>
       <div class="table-foot"><span><i class="dot dot-sand"></i> CRUD: el valor se sobrescribe</span><span><i class="dot dot-green"></i> Eventos: cada cambio queda registrado</span><button class="text-button" id="rebuild-button">↻ Reconstruir proyección</button></div>
@@ -86,8 +93,31 @@
       <div class="eyebrow">NUEVO REGISTRO</div><h2>Añadir artículo</h2>
       <label class="field">CÓDIGO<input name="sku" maxlength="40" placeholder="p. ej. CAFE-01" required></label>
       <label class="field">NOMBRE<input name="name" maxlength="120" placeholder="p. ej. Café en grano" required></label>
+      <label class="field">UBICACIÓN<input name="location" maxlength="80" placeholder="p. ej. A-01"></label>
+      <label class="field">STOCK MÍNIMO<input name="minimum_stock" type="number" min="0" step="1" value="0" required></label>
       <div class="dialog-actions"><button class="button button-quiet" type="button" id="cancel-item">Cancelar</button><button class="button button-dark" type="submit">Crear artículo</button></div>
     </form>
+  </dialog>
+  <dialog id="event-dialog" aria-labelledby="event-detail-title">
+    <div class="dialog-card event-dialog-card">
+      <button class="dialog-close" type="button" data-close-event-dialog aria-label="Cerrar">×</button>
+      <div class="eyebrow">REGISTRO INMUTABLE</div>
+      <h2 id="event-detail-title">Detalle del movimiento</h2>
+      <p id="event-detail-loading" class="event-detail-message" role="status">Cargando movimiento…</p>
+      <p id="event-detail-error" class="event-detail-message event-detail-error" role="alert" hidden></p>
+      <dl id="event-detail-content" class="event-detail-grid" hidden>
+        <div><dt>CÓDIGO</dt><dd id="event-detail-sku"></dd></div>
+        <div><dt>UBICACIÓN ACTUAL</dt><dd id="event-detail-location"></dd></div>
+        <div><dt>CANTIDAD</dt><dd id="event-detail-quantity"></dd></div>
+        <div><dt>SALDO ANTERIOR → POSTERIOR</dt><dd id="event-detail-balance"></dd></div>
+        <div><dt>VERSIÓN</dt><dd id="event-detail-version"></dd></div>
+        <div><dt>FECHA Y HORA</dt><dd id="event-detail-date"></dd></div>
+        <div><dt>MOTIVO</dt><dd id="event-detail-reason"></dd></div>
+        <div id="event-detail-target-row"><dt>STOCK OBJETIVO</dt><dd id="event-detail-target"></dd></div>
+        <div class="event-detail-full-id"><dt>UUID</dt><dd id="event-detail-id"></dd></div>
+      </dl>
+      <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-event-dialog>Cerrar</button></div>
+    </div>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/app.js" defer></script>

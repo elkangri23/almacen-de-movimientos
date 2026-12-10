@@ -62,6 +62,17 @@ def parse_date_filter(params: dict[str, list[str]], key: str) -> str | None:
     return value
 
 
+def normalize_event_id(value: object | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise DomainError("La clave de idempotencia debe ser un UUID válido")
+    try:
+        return str(uuid.UUID(value.strip()))
+    except ValueError:
+        raise DomainError("La clave de idempotencia debe ser un UUID válido")
+
+
 def connect() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(DB_PATH, timeout=10)
@@ -80,7 +91,9 @@ def initialize() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 sku TEXT NOT NULL UNIQUE,
                 name TEXT NOT NULL,
+                location TEXT NOT NULL DEFAULT '',
                 crud_stock INTEGER NOT NULL DEFAULT 0 CHECK (crud_stock >= 0),
+                minimum_stock INTEGER NOT NULL DEFAULT 0 CHECK (minimum_stock >= 0),
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS stock_projection (
@@ -120,6 +133,11 @@ def initialize() -> None:
             db.execute("ALTER TABLE stock_events ADD COLUMN target_stock INTEGER")
         if "schema_version" not in columns:
             db.execute("ALTER TABLE stock_events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1")
+        item_columns = {row["name"] for row in db.execute("PRAGMA table_info(items)")}
+        if "minimum_stock" not in item_columns:
+            db.execute("ALTER TABLE items ADD COLUMN minimum_stock INTEGER NOT NULL DEFAULT 0 CHECK (minimum_stock >= 0)")
+        if "location" not in item_columns:
+            db.execute("ALTER TABLE items ADD COLUMN location TEXT NOT NULL DEFAULT ''")
 
 
 def item_or_404(db: sqlite3.Connection, item_id: int) -> sqlite3.Row:
@@ -132,30 +150,45 @@ def item_or_404(db: sqlite3.Connection, item_id: int) -> sqlite3.Row:
 def create_item(db: sqlite3.Connection, data: dict) -> dict:
     sku = str(data.get("sku", "")).strip()
     name = str(data.get("name", "")).strip()
+    location = str(data.get("location", "")).strip()
     if not sku or len(sku) > 40:
         raise DomainError("El código es obligatorio y debe tener 40 caracteres como máximo")
     if not name or len(name) > 120:
         raise DomainError("El nombre es obligatorio y debe tener 120 caracteres como máximo")
+    if len(location) > 80:
+        raise DomainError("La ubicación debe tener 80 caracteres como máximo")
+    minimum_stock = data.get("minimum_stock", 0)
+    if isinstance(minimum_stock, bool) or not isinstance(minimum_stock, int) or minimum_stock < 0:
+        raise DomainError("El stock mínimo debe ser un entero igual o mayor que cero")
     stamp = now()
+    normalized_sku = normalize_search_text(sku)
+    db.execute("BEGIN IMMEDIATE")
     try:
-        with db:
-            cur = db.execute(
-                "INSERT INTO items(sku, name, created_at) VALUES (?, ?, ?)",
-                (sku, name, stamp),
-            )
-            item_id = cur.lastrowid
-            db.execute(
-                "INSERT INTO stock_projection(item_id, quantity, version, updated_at) VALUES (?, 0, 0, ?)",
-                (item_id, stamp),
-            )
-    except sqlite3.IntegrityError:
-        raise DomainError("Ya existe un artículo con ese código", 409)
+        existing_skus = db.execute("SELECT sku FROM items").fetchall()
+        if any(normalize_search_text(row["sku"]) == normalized_sku for row in existing_skus):
+            raise DomainError("Ya existe un artículo con ese código", 409)
+        cur = db.execute(
+            "INSERT INTO items(sku, name, location, minimum_stock, created_at) VALUES (?, ?, ?, ?, ?)",
+            (sku, name, location, minimum_stock, stamp),
+        )
+        item_id = cur.lastrowid
+        db.execute(
+            "INSERT INTO stock_projection(item_id, quantity, version, updated_at) VALUES (?, 0, 0, ?)",
+            (item_id, stamp),
+        )
+        db.commit()
+    except sqlite3.IntegrityError as error:
+        db.rollback()
+        raise DomainError("Ya existe un artículo con ese código", 409) from error
+    except Exception:
+        db.rollback()
+        raise
     return get_item(db, item_id)
 
 
 def get_item(db: sqlite3.Connection, item_id: int) -> dict:
     row = db.execute(
-        """SELECT i.id, i.sku, i.name, i.crud_stock, i.created_at,
+        """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.minimum_stock, i.created_at,
                   COALESCE(p.quantity, 0) AS event_stock,
                   COALESCE(p.version, 0) AS version,
                   p.updated_at AS projection_updated_at
@@ -170,7 +203,7 @@ def get_item(db: sqlite3.Connection, item_id: int) -> dict:
 
 def list_items(db: sqlite3.Connection) -> list[dict]:
     rows = db.execute(
-        """SELECT i.id, i.sku, i.name, i.crud_stock, i.created_at,
+        """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.minimum_stock, i.created_at,
                   COALESCE(p.quantity, 0) AS event_stock,
                   COALESCE(p.version, 0) AS version,
                   p.updated_at AS projection_updated_at
@@ -199,13 +232,7 @@ def record_event(
     reason = reason.strip()
     if not reason or len(reason) > 240:
         raise DomainError("Indica un motivo de hasta 240 caracteres")
-    if event_id is not None and not isinstance(event_id, str):
-        raise DomainError("La clave de idempotencia debe ser un UUID válido")
-    event_id = (event_id or str(uuid.uuid4())).strip()
-    try:
-        uuid.UUID(event_id)
-    except ValueError:
-        raise DomainError("La clave de idempotencia debe ser un UUID válido")
+    event_id = normalize_event_id(event_id) or str(uuid.uuid4())
 
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -271,7 +298,7 @@ def rebuild_projection(db: sqlite3.Connection, item_id: int | None = None) -> di
             current = 0
             version = 0
             events = db.execute(
-                "SELECT event_type, quantity FROM stock_events WHERE item_id = ? ORDER BY id",
+                "SELECT event_type, quantity, version FROM stock_events WHERE item_id = ? ORDER BY id",
                 (item["id"],),
             ).fetchall()
             for event in events:
@@ -283,7 +310,7 @@ def rebuild_projection(db: sqlite3.Connection, item_id: int | None = None) -> di
                     current += event["quantity"]
                 if current < 0:
                     raise DomainError(f"El historial del artículo {item['id']} produce stock negativo", 409)
-                version += 1
+                version = max(version, event["version"])
             db.execute(
                 """INSERT INTO stock_projection(item_id, quantity, version, updated_at) VALUES (?, ?, ?, ?)
                    ON CONFLICT(item_id) DO UPDATE SET quantity=excluded.quantity,
@@ -304,18 +331,18 @@ def seed_demo(db: sqlite3.Connection) -> dict:
 
     examples = [
         {
-            "sku": "CAFE-01", "name": "Café en grano", "crud_stock": 11,
+            "sku": "CAFE-01", "name": "Café en grano", "location": "A-01", "crud_stock": 11, "minimum_stock": 5,
             "events": [("RECEIPT", 20, "Compra inicial"),
                        ("CONSUMPTION", 5, "Consumo en cafetería"),
                        ("ADJUSTMENT_TO", 13, "Recuento físico")],
         },
         {
-            "sku": "TAZA-01", "name": "Taza cerámica", "crud_stock": 9,
+            "sku": "TAZA-01", "name": "Taza cerámica", "location": "B-03", "crud_stock": 9, "minimum_stock": 4,
             "events": [("RECEIPT", 12, "Compra inicial"),
                        ("CONSUMPTION", 3, "Rotura durante el uso")],
         },
         {
-            "sku": "LECHE-01", "name": "Leche entera", "crud_stock": 4,
+            "sku": "LECHE-01", "name": "Leche entera", "location": "C-02", "crud_stock": 4, "minimum_stock": 6,
             "events": [("RECEIPT", 10, "Compra inicial"),
                        ("CONSUMPTION", 6, "Consumo en cafetería")],
         },
@@ -324,8 +351,8 @@ def seed_demo(db: sqlite3.Connection) -> dict:
     for example in examples:
         stamp = now()
         cursor = db.execute(
-            "INSERT INTO items(sku, name, crud_stock, created_at) VALUES (?, ?, ?, ?)",
-            (example["sku"], example["name"], example["crud_stock"], stamp),
+            "INSERT INTO items(sku, name, location, crud_stock, minimum_stock, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (example["sku"], example["name"], example["location"], example["crud_stock"], example["minimum_stock"], stamp),
         )
         item_id = cursor.lastrowid
         db.execute(
@@ -361,10 +388,20 @@ def seed_demo(db: sqlite3.Connection) -> dict:
 
 
 def audit_projection(db: sqlite3.Connection) -> dict:
+    out_of_order_items = set()
+    expected_versions: dict[int, int] = {}
+    for event in db.execute("SELECT item_id, version FROM stock_events ORDER BY item_id, id"):
+        expected = expected_versions.get(event["item_id"], 0) + 1
+        if event["version"] != expected:
+            out_of_order_items.add(event["item_id"])
+        expected_versions[event["item_id"]] = expected
     rows = db.execute(
         """SELECT i.id AS item_id, i.sku, i.name,
                   p.quantity AS projected_stock, p.version AS projected_version,
-                  COUNT(e.id) AS replayed_version,
+                  COUNT(e.id) AS replayed_event_count,
+                  COALESCE(MAX(e.version), 0) AS replayed_version,
+                  COALESCE(MIN(e.version), 0) AS first_event_version,
+                  COALESCE(MAX(e.version), 0) AS last_event_version,
                   COALESCE(SUM(CASE
                       WHEN e.event_type='RECEIPT' THEN e.quantity
                       WHEN e.event_type='CONSUMPTION' THEN -e.quantity
@@ -379,10 +416,22 @@ def audit_projection(db: sqlite3.Connection) -> dict:
     mismatches = []
     for row in rows:
         missing_projection = row["projected_stock"] is None or row["projected_version"] is None
-        if (
+        version_sequence_valid = (
+            row["replayed_event_count"] == 0
+            or (
+                row["first_event_version"] == 1
+                and row["last_event_version"] == row["replayed_event_count"]
+                and row["item_id"] not in out_of_order_items
+            )
+        )
+        projection_mismatch = (
             missing_projection
             or row["projected_stock"] != row["replayed_stock"]
             or row["projected_version"] != row["replayed_version"]
+        )
+        if (
+            projection_mismatch
+            or not version_sequence_valid
         ):
             mismatches.append({
                 "item_id": row["item_id"],
@@ -392,12 +441,18 @@ def audit_projection(db: sqlite3.Connection) -> dict:
                 "replayed_stock": row["replayed_stock"],
                 "projected_version": row["projected_version"],
                 "replayed_version": row["replayed_version"],
+                "replayed_event_count": row["replayed_event_count"],
+                "first_event_version": row["first_event_version"],
+                "last_event_version": row["last_event_version"],
+                "version_sequence_valid": version_sequence_valid,
+                "projection_mismatch": projection_mismatch,
                 "missing_projection": missing_projection,
             })
     return {
         "consistent": not mismatches,
         "items_checked": len(rows),
         "mismatch_count": len(mismatches),
+        "repairable": any(item["projection_mismatch"] for item in mismatches),
         "mismatches": mismatches,
     }
 
@@ -461,24 +516,48 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with connect() as db:
                 if path == "/api/items/export.csv":
+                    params = parse_qs(urlparse(self.path).query)
+                    search_term = params.get("q", [""])[0].strip()
+                    differences_only = params.get("differences_only", ["false"])[0]
+                    low_stock_only = params.get("low_stock", ["false"])[0]
+                    if len(search_term) > 120:
+                        raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
+                    if differences_only not in {"true", "false"}:
+                        raise DomainError("differences_only debe ser true o false")
+                    if low_stock_only not in {"true", "false"}:
+                        raise DomainError("low_stock debe ser true o false")
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
-                        "codigo", "articulo", "stock_crud", "stock_eventos",
+                        "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos", "stock_minimo", "stock_bajo",
                         "diferencia_crud_menos_eventos", "version_eventos",
                     ])
-                    rows = db.execute(
-                        """SELECT i.sku, i.name, i.crud_stock,
+                    query = """SELECT i.sku, i.name, i.location, i.crud_stock,
                                   COALESCE(p.quantity, 0) AS event_stock,
-                                  COALESCE(p.version, 0) AS version
+                                  COALESCE(p.version, 0) AS version, i.minimum_stock
                            FROM items i LEFT JOIN stock_projection p ON p.item_id=i.id
-                           ORDER BY i.name COLLATE NOCASE, i.id"""
-                    )
+                           """
+                    clauses = []
+                    args: list[str] = []
+                    if search_term:
+                        clauses.append("(normalize_search_text(i.sku) LIKE ? ESCAPE '\\' OR normalize_search_text(i.name) LIKE ? ESCAPE '\\' OR normalize_search_text(i.location) LIKE ? ESCAPE '\\')")
+                        pattern = like_contains(normalize_search_text(search_term))
+                        args.extend((pattern, pattern, pattern))
+                    if differences_only == "true":
+                        clauses.append("i.crud_stock != COALESCE(p.quantity, 0)")
+                    if low_stock_only == "true":
+                        clauses.append("i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock")
+                    if clauses:
+                        query += " WHERE " + " AND ".join(clauses)
+                    query += " ORDER BY i.name COLLATE NOCASE, i.id"
+                    rows = db.execute(query, args)
                     for row in rows:
                         writer.writerow([
                             spreadsheet_safe_text(row["sku"]),
                             spreadsheet_safe_text(row["name"]),
+                            spreadsheet_safe_text(row["location"]),
                             row["crud_stock"], row["event_stock"],
+                            row["minimum_stock"], row["minimum_stock"] > 0 and row["event_stock"] < row["minimum_stock"],
                             row["crud_stock"] - row["event_stock"], row["version"],
                         ])
                     self.send_csv(output.getvalue(), "comparacion-almacen.csv")
@@ -495,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
                     if event_type is not None and event_type not in {"RECEIPT", "CONSUMPTION", "ADJUSTMENT"}:
                         raise DomainError("Tipo de movimiento no válido")
-                    query = """SELECT e.*, i.sku, i.name AS item_name
+                    query = """SELECT e.*, i.sku, i.name AS item_name, i.location
                                FROM stock_events e JOIN items i ON i.id=e.item_id"""
                     clauses = []
                     args: list[int | str] = []
@@ -522,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
                             continue
                         if search_term and not any(
                             normalize_search_text(search_term) in normalize_search_text(value)
-                            for value in (row["event_id"], row["event_type"], row["sku"], row["item_name"], row["reason"])
+                            for value in (row["event_id"], row["event_type"], row["sku"], row["item_name"], row["location"], row["reason"])
                         ):
                             continue
                         event_date = row["occurred_at"][:10]
@@ -548,7 +627,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif re.fullmatch(r"/api/events/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", path):
                     event_id = str(uuid.UUID(path.rsplit("/", 1)[1]))
                     row = db.execute(
-                        """SELECT e.*, i.sku, i.name AS item_name,
+                        """SELECT e.*, i.sku, i.name AS item_name, i.location,
                                   COALESCE((SELECT SUM(CASE
                                       WHEN replay.event_type='RECEIPT' THEN replay.quantity
                                       WHEN replay.event_type='CONSUMPTION' THEN -replay.quantity
@@ -582,7 +661,7 @@ class Handler(BaseHTTPRequestHandler):
                     before_id = parse_positive_id(params["before_id"][0]) if params.get("before_id") else None
                     if limit < 1 or limit > 100:
                         raise DomainError("limit debe estar entre 1 y 100")
-                    query = """SELECT e.*, i.sku, i.name AS item_name,
+                    query = """SELECT e.*, i.sku, i.name AS item_name, i.location,
                                COALESCE((SELECT SUM(CASE
                                    WHEN replay.event_type='RECEIPT' THEN replay.quantity
                                    WHEN replay.event_type='CONSUMPTION' THEN -replay.quantity
@@ -599,9 +678,9 @@ class Handler(BaseHTTPRequestHandler):
                         filter_clauses.append("e.event_type = ?")
                         filter_args.append(event_type)
                     if search_term:
-                        filter_clauses.append("(e.event_id LIKE ? ESCAPE '\\' OR normalize_search_text(e.event_type) LIKE ? ESCAPE '\\' OR normalize_search_text(i.sku) LIKE ? ESCAPE '\\' OR normalize_search_text(i.name) LIKE ? ESCAPE '\\' OR normalize_search_text(e.reason) LIKE ? ESCAPE '\\')")
+                        filter_clauses.append("(e.event_id LIKE ? ESCAPE '\\' OR normalize_search_text(e.event_type) LIKE ? ESCAPE '\\' OR normalize_search_text(i.sku) LIKE ? ESCAPE '\\' OR normalize_search_text(i.name) LIKE ? ESCAPE '\\' OR normalize_search_text(i.location) LIKE ? ESCAPE '\\' OR normalize_search_text(e.reason) LIKE ? ESCAPE '\\')")
                         pattern = like_contains(normalize_search_text(search_term))
-                        filter_args.extend((pattern, pattern, pattern, pattern, pattern))
+                        filter_args.extend((pattern, pattern, pattern, pattern, pattern, pattern))
                     if from_date:
                         filter_clauses.append("substr(e.occurred_at, 1, 10) >= ?")
                         filter_args.append(from_date)
@@ -666,6 +745,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.send_json(404, {"error": "Ruta API no encontrada"})
                         return
                     item_id = int(match.group(1))
+                    event_id = normalize_event_id(data.get("event_id"))
                     if match.group(2) == "corrections":
                         target = data.get("target_stock")
                         if isinstance(target, bool) or not isinstance(target, int) or target < 0:
@@ -681,17 +761,9 @@ class Handler(BaseHTTPRequestHandler):
                             current = projection["quantity"]
                             correction_version = projection["version"]
                         reason = str(data.get("reason", "")).strip()
-                        provided_event_id = data.get("event_id")
-                        if provided_event_id is not None:
-                            if not isinstance(provided_event_id, str):
-                                raise DomainError("La clave de idempotencia debe ser un UUID válido")
-                            provided_event_id = provided_event_id.strip()
-                            try:
-                                uuid.UUID(provided_event_id)
-                            except ValueError:
-                                raise DomainError("La clave de idempotencia debe ser un UUID válido")
+                        if event_id is not None:
                             previous = db.execute(
-                                "SELECT * FROM stock_events WHERE event_id = ?", (provided_event_id,)
+                                "SELECT * FROM stock_events WHERE event_id = ?", (event_id,)
                             ).fetchone()
                             if previous:
                                 matches = (
@@ -718,7 +790,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise DomainError("expected_version debe ser un entero igual o mayor que cero")
                     result, created = record_event(
                         db, item_id, event_type, quantity, str(data.get("reason", "")),
-                        data.get("event_id"), expected,
+                        event_id, expected,
                         target if match.group(2) == "corrections" else None,
                     )
                     self.send_json(201 if created else 200, {"event": result, "item": get_item(db, item_id)})
@@ -730,19 +802,38 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(409, {"error": "La operación entra en conflicto con los datos existentes"})
 
     def do_PATCH(self) -> None:
-        match = re.fullmatch(r"/api/crud/items/(\d+)/stock", urlparse(self.path).path)
-        if not match:
+        path = urlparse(self.path).path
+        stock_match = re.fullmatch(r"/api/crud/items/(\d+)/stock", path)
+        minimum_match = re.fullmatch(r"/api/items/(\d+)/minimum-stock", path)
+        location_match = re.fullmatch(r"/api/items/(\d+)/location", path)
+        if not stock_match and not minimum_match and not location_match:
             self.send_json(404, {"error": "Ruta API no encontrada"})
             return
         try:
+            match = minimum_match or stock_match or location_match
             item_id = int(match.group(1))
             data = self.body_json()
-            stock = data.get("stock")
-            if isinstance(stock, bool) or not isinstance(stock, int) or stock < 0:
-                raise DomainError("El stock debe ser un entero igual o mayor que cero")
+            if location_match:
+                location = data.get("location")
+                if not isinstance(location, str) or len(location.strip()) > 80:
+                    raise DomainError("La ubicación debe tener 80 caracteres como máximo")
+                value = location.strip()
+                column = "location"
+            elif minimum_match:
+                stock = data.get("minimum_stock")
+                column = "minimum_stock"
+                message = "El stock mínimo debe ser un entero igual o mayor que cero"
+                value = stock
+            else:
+                stock = data.get("stock")
+                column = "crud_stock"
+                message = "El stock debe ser un entero igual o mayor que cero"
+                value = stock
+            if not location_match and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                raise DomainError(message)
             with connect() as db:
                 item_or_404(db, item_id)
-                db.execute("UPDATE items SET crud_stock=? WHERE id=?", (stock, item_id))
+                db.execute(f"UPDATE items SET {column}=? WHERE id=?", (value, item_id))
                 db.commit()
                 self.send_json(200, {"item": get_item(db, item_id)})
         except DomainError as error:
