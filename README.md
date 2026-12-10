@@ -1,53 +1,72 @@
 # Almacén de movimientos
 
-## De qué va
+Demo de inventario para comparar un CRUD tradicional con un registro de eventos. El stock CRUD se puede sobrescribir; el stock de eventos se reconstruye sumando entradas, restando consumos y aplicando ajustes compensatorios. Los movimientos ya guardados no se editan ni se borran desde la aplicación.
 
-Un inventario pequeño donde el stock no se cambia editando una cifra directamente. Se registran entradas, consumos y correcciones; el estado actual se obtiene reconstruyendo esos movimientos.
+## Ejecutar
 
-La demo servirá para estudiar *event sourcing* con un dominio fácil de entender y para compararlo con una tabla CRUD tradicional.
+Requiere Python 3.10 o posterior. No necesita dependencias externas.
 
-## Objetivo
+```powershell
+python app.py
+```
 
-Construir un almacén cuyo historial de eventos permita reconstruir el stock actual, consultar cómo se llegó a él y corregir errores sin borrar lo ocurrido.
+Abre <http://127.0.0.1:8000>. La base SQLite se crea en `data/inventory.db` al iniciar. Para cambiar el puerto o la ubicación de la base:
 
-## Qué queremos aprender
+```powershell
+$env:INVENTORY_PORT = "8080"
+$env:INVENTORY_DB = "C:\datos\almacen.db"
+python app.py
+```
 
-- Representar hechos del dominio como eventos inmutables.
-- Aplicar eventos en orden para reconstruir el estado (*replay*).
-- Crear proyecciones de lectura separadas del registro de escritura.
-- Corregir mediante eventos compensatorios en vez de reescribir el historial.
-- Entender versionado, orden e idempotencia al registrar movimientos.
-- Comparar las consultas y complejidad con un CRUD tradicional.
-- Distinguir *event sourcing* del patrón *outbox*, aunque puedan combinarse.
+## Usar la demo
 
-## Concepto que probaremos
+1. Crea un artículo con su código y nombre.
+2. Usa los botones `+` y `−` de la columna CRUD para sobrescribir el stock de referencia.
+3. Registra entradas o consumos para actualizar el registro de eventos.
+4. Si el recuento físico difiere, indica el stock real en **Ajustar stock**. Se añade un evento `ADJUSTMENT` con la diferencia y el motivo.
+5. Pulsa **Reconstruir proyección** para volver a calcular el stock desde todos los eventos guardados.
 
-Cada movimiento queda registrado con tipo, artículo, cantidad, fecha y motivo. El stock actual se deriva sumando entradas y restando salidas. Una corrección crea un evento adicional que explica el ajuste; no desaparece el movimiento original. La vista del inventario es una proyección reconstruible.
+El consumo o ajuste que deje el stock de eventos por debajo de cero se rechaza. La interfaz envía la versión que vio al registrar una entrada o consumo; si otra operación cambió el stock, pide actualizar antes de reintentar. Cada envío mantiene una clave UUID mientras se reintenta, de modo que repetir la misma operación no duplica el evento. Reutilizar la clave con otros datos da un conflicto.
 
-## Cómo la desarrollaríamos
+## API
 
-1. **Versión de referencia CRUD.** Implementar un inventario mínimo con stock editable y anotar qué historial se pierde.
-2. **Registro de eventos.** Definir eventos de entrada, consumo y ajuste y guardarlos de forma append-only.
-3. **Proyección de stock.** Calcular el estado actual reproduciendo los movimientos y mostrar su historial.
-4. **Correcciones y reconstrucción.** Añadir ajustes compensatorios y una acción para regenerar la proyección desde cero.
-5. **Casos límite.** Probar movimientos duplicados, orden, artículos inexistentes y stock negativo.
-6. **Comparación.** Documentar qué consultas son sencillas o difíciles en ambos modelos y cuándo no convendría usar event sourcing.
+La interfaz usa la misma API JSON que se puede consultar directamente:
 
-## Alcance inicial
+| Método | Ruta | Uso |
+| --- | --- | --- |
+| `GET` | `/api/health` | Estado del servidor |
+| `GET` | `/api/projection/status` | Comparar las existencias proyectadas con la reproducción de eventos |
+| `GET` | `/api/items` | Artículos y stocks CRUD/proyectado |
+| `POST` | `/api/items` | Crear artículo: `{"sku":"CAFE-01","name":"Café"}` |
+| `GET` | `/api/events` | Página de 50 eventos con saldo posterior; admite `item_id`, `limit` (máx. 100) y `before_id`; devuelve cursor y total global |
+| `GET` | `/api/events/export.csv` | Exportar el historial completo, opcionalmente filtrado con `item_id` |
+| `POST` | `/api/items/{id}/movements` | Entrada o consumo con `type`, `quantity` y `reason` |
+| `POST` | `/api/items/{id}/corrections` | Ajuste con `target_stock` y `reason` |
+| `PATCH` | `/api/crud/items/{id}/stock` | Sobrescribir el stock CRUD con `stock` |
+| `POST` | `/api/projection/rebuild` | Reconstruir todos los stocks; opcional `item_id` |
 
-- Un almacén, pocos artículos y tres tipos de movimiento.
-- Listado de movimientos con fecha y motivo.
-- Vista de stock actual e historial por artículo.
-- Proyección que se pueda reconstruir desde el registro.
+Ejemplo de entrada o consumo:
 
-## Tecnologías candidatas
+```json
+{"type":"CONSUMPTION","quantity":2,"reason":"Uso en preparación","event_id":"079941f8-8938-4599-a9a2-42f384048d38","expected_version":3}
+```
 
-Una API sencilla y una base de datos relacional bastan. El foco es el modelo y las garantías, no una plataforma de eventos externa. Se puede añadir una interfaz web mínima para comparar la vista actual y el historial.
+Ejemplo de corrección: `{"target_stock": 8, "reason":"Recuento físico", "event_id":"079941f8-8938-4599-a9a2-42f384048d38"}`.
 
-## Terminado cuando
+Los tipos de evento son `RECEIPT`, `CONSUMPTION` y `ADJUSTMENT`. El ajuste guarda una cantidad firmada y el objetivo indicado, para que los reintentos de una corrección también sean idempotentes. La versión por artículo aumenta con cada evento. `event_id` puede ser un UUID generado por el cliente; si se omite, el servidor genera uno.
 
-Se puede reconstruir el stock únicamente desde los eventos guardados, las correcciones mantienen visible el historial y la demo permite comparar este modelo con el CRUD de referencia.
+En el CSV, `cantidad` conserva el valor del evento y `variacion_stock` indica el cambio firmado que se aplica al saldo (el consumo es negativo). La exportación incluye todos los eventos, aunque el historial de pantalla se cargue por páginas.
 
-## Fuera del primer prototipo
+## Estructura
 
-Contabilidad, múltiples almacenes complejos, particionado, CQRS distribuido y un bus de eventos externo. Se mantendrá como una aplicación de aprendizaje pequeña.
+- `app.py`: servidor HTTP, API, reglas de dominio y persistencia SQLite.
+- `static/`: interfaz web sin compilación ni dependencias JavaScript.
+- `data/`: base local creada al arrancar (ignorada por Git).
+
+La proyección actual se actualiza en la misma transacción que el evento. Su reconstrucción lee el registro ordenado y reemplaza la proyección. Triggers de SQLite impiden actualizar o borrar eventos. La tabla CRUD usa una columna independiente y no genera eventos, para que la comparación muestre claramente lo que se pierde al sobrescribir el valor.
+
+La comparación de consultas, garantías y costes está en [`docs/comparacion.md`](docs/comparacion.md).
+
+## Alcance del prototipo
+
+Un almacén, cantidades enteras, catálogo pequeño y persistencia local. No incluye autenticación, múltiples almacenes, borrado de artículos, contabilidad ni mensajería distribuida.

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7f4">
+  <title>Almacén de movimientos</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/history.css">
+  <link rel="stylesheet" href="/status.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Almacén, inicio"><span class="brand-mark">A</span><span>Almacén<span class="brand-light"> / movimientos</span></span></a>
+    <div class="top-meta"><span class="live-dot"></span> DEMO LOCAL <span class="meta-divider"></span> EVENT SOURCING</div>
+  </header>
+
+  <main class="shell">
+    <section class="intro">
+      <div class="eyebrow">LABORATORIO DE INVENTARIO <span>01 — 06</span></div>
+      <h1>El stock cambia.<br><em>El historial permanece.</em></h1>
+      <p class="lead">Dos formas de entender el mismo almacén. Compara el número editable con el estado reconstruido desde sus movimientos.</p>
+    </section>
+
+    <section class="summary-grid" aria-label="Resumen">
+      <article class="summary-card"><span class="summary-label">ARTÍCULOS</span><strong id="item-count">—</strong><span class="summary-note">en el almacén</span></article>
+      <article class="summary-card"><span class="summary-label">MOVIMIENTOS</span><strong id="event-count">—</strong><span class="summary-note">eventos registrados</span></article>
+      <article class="summary-card accent-card" id="projection-card"><span class="summary-label">PROYECCIÓN</span><strong id="projection-status">Comprobando…</strong><span class="summary-note" id="projection-note">saldo comparado con el registro</span></article>
+    </section>
+
+    <section class="workspace">
+      <div class="section-heading">
+        <div><div class="eyebrow">01 / INVENTARIO</div><h2>Artículos</h2></div>
+        <button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button>
+      </div>
+
+      <div class="comparison-labels"><span>REFERENCIA CRUD <small>stock editable</small></span><span class="versus">↔</span><span>REGISTRO DE EVENTOS <small>stock derivado</small></span></div>
+      <div class="inventory-table-wrap">
+        <table class="inventory-table">
+          <thead><tr><th>ARTÍCULO</th><th>CÓDIGO</th><th>CRUD <span class="th-hint">editable</span></th><th>EVENTOS <span class="th-hint">reconstruido</span></th><th>VERSIÓN</th><th></th></tr></thead>
+          <tbody id="inventory-body"><tr><td colspan="6" class="empty">Cargando inventario…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="table-foot"><span><i class="dot dot-sand"></i> CRUD: el valor se sobrescribe</span><span><i class="dot dot-green"></i> Eventos: cada cambio queda registrado</span><button class="text-button" id="rebuild-button">↻ Reconstruir proyección</button></div>
+    </section>
+
+    <section class="lower-grid">
+      <div class="panel movement-panel">
+        <div class="panel-heading"><div><div class="eyebrow">02 / ESCRITURA</div><h2>Registrar movimiento</h2></div><span class="panel-icon">↗</span></div>
+        <form id="movement-form" class="form-grid">
+          <label class="field field-wide">ARTÍCULO<select name="item_id" id="movement-item" required><option value="">Selecciona un artículo</option></select></label>
+          <label class="field">TIPO<select name="type"><option value="RECEIPT">Entrada</option><option value="CONSUMPTION">Consumo</option></select></label>
+          <label class="field">CANTIDAD<input name="quantity" type="number" min="1" step="1" placeholder="0" required></label>
+          <label class="field field-wide">MOTIVO<input name="reason" maxlength="240" placeholder="Compra, uso, devolución…" required></label>
+          <button class="button button-green field-wide" type="submit">Guardar movimiento <span>→</span></button>
+        </form>
+      </div>
+
+      <div class="panel correction-panel">
+        <div class="panel-heading"><div><div class="eyebrow">03 / CORRECCIÓN</div><h2>Ajustar stock</h2></div><span class="panel-icon">＋/−</span></div>
+        <p class="panel-copy">Indica el stock real. Guardaremos solo la diferencia como un evento compensatorio; el historial anterior se conserva.</p>
+        <form id="correction-form" class="form-grid correction-form">
+          <label class="field field-wide">ARTÍCULO<select name="item_id" class="item-select" required><option value="">Selecciona un artículo</option></select></label>
+          <label class="field">STOCK REAL<input name="target_stock" type="number" min="0" step="1" placeholder="0" required></label>
+          <label class="field">MOTIVO<input name="reason" maxlength="240" placeholder="Recuento físico…" required></label>
+          <button class="button button-outline field-wide" type="submit">Registrar ajuste <span>→</span></button>
+        </form>
+      </div>
+    </section>
+
+    <section class="section-heading history-heading"><div><div class="eyebrow">04 / HISTORIAL</div><h2>Últimos movimientos</h2></div><div class="history-tools"><a class="button button-quiet" id="export-csv" href="/api/events/export.csv">Exportar CSV ↓</a><label class="filter-label">FILTRAR<select id="history-filter"><option value="">Todos los artículos</option></select></label></div></section>
+    <section class="history-list" id="history-list"><div class="empty">Todavía no hay movimientos.</div></section>
+    <div class="history-pagination"><button class="button button-quiet" id="history-more" hidden>Ver movimientos anteriores</button></div>
+
+    <footer><span>ALMACÉN DE MOVIMIENTOS <i>·</i> PROTOTIPO DE APRENDIZAJE</span><span>SQLite <i>·</i> event log append-only</span></footer>
+  </main>
+  <dialog id="item-dialog">
+    <form id="item-form" method="dialog" class="dialog-card">
+      <button class="dialog-close" type="button" aria-label="Cerrar">×</button>
+      <div class="eyebrow">NUEVO REGISTRO</div><h2>Añadir artículo</h2>
+      <label class="field">CÓDIGO<input name="sku" maxlength="40" placeholder="p. ej. CAFE-01" required></label>
+      <label class="field">NOMBRE<input name="name" maxlength="120" placeholder="p. ej. Café en grano" required></label>
+      <div class="dialog-actions"><button class="button button-quiet" type="button" id="cancel-item">Cancelar</button><button class="button button-dark" type="submit">Crear artículo</button></div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>
