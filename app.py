@@ -20,6 +20,14 @@ ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("INVENTORY_DB", ROOT / "data" / "inventory.db"))
 HOST = os.environ.get("INVENTORY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("INVENTORY_PORT", "8000"))
+MAX_SAFE_INTEGER = (1 << 53) - 1
+EVENTS_WITH_BALANCES_SQL = """
+    SELECT source.*,
+           SUM(CASE WHEN source.event_type='CONSUMPTION' THEN -source.quantity ELSE source.quantity END)
+               OVER (PARTITION BY source.item_id ORDER BY source.id
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS stock_after
+    FROM stock_events source
+"""
 
 
 class DomainError(Exception):
@@ -94,6 +102,7 @@ def initialize() -> None:
                 location TEXT NOT NULL DEFAULT '',
                 crud_stock INTEGER NOT NULL DEFAULT 0 CHECK (crud_stock >= 0),
                 minimum_stock INTEGER NOT NULL DEFAULT 0 CHECK (minimum_stock >= 0),
+                archived_at TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS stock_projection (
@@ -113,6 +122,9 @@ def initialize() -> None:
                 target_stock INTEGER,
                 reason TEXT NOT NULL,
                 occurred_at TEXT NOT NULL,
+                item_sku TEXT NOT NULL DEFAULT '',
+                item_name TEXT NOT NULL DEFAULT '',
+                item_location TEXT NOT NULL DEFAULT '',
                 UNIQUE(item_id, version)
             );
             CREATE INDEX IF NOT EXISTS idx_events_item_id ON stock_events(item_id, id DESC);
@@ -138,6 +150,27 @@ def initialize() -> None:
             db.execute("ALTER TABLE items ADD COLUMN minimum_stock INTEGER NOT NULL DEFAULT 0 CHECK (minimum_stock >= 0)")
         if "location" not in item_columns:
             db.execute("ALTER TABLE items ADD COLUMN location TEXT NOT NULL DEFAULT ''")
+        if "archived_at" not in item_columns:
+            db.execute("ALTER TABLE items ADD COLUMN archived_at TEXT")
+        snapshot_columns = {"item_sku", "item_name", "item_location"}
+        missing_snapshot_columns = snapshot_columns - columns
+        if missing_snapshot_columns:
+            db.execute("DROP TRIGGER IF EXISTS stock_events_reject_update")
+            for column in sorted(missing_snapshot_columns):
+                db.execute(f"ALTER TABLE stock_events ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            db.execute(
+                """UPDATE stock_events
+                   SET item_sku=(SELECT sku FROM items WHERE items.id=stock_events.item_id),
+                       item_name=(SELECT name FROM items WHERE items.id=stock_events.item_id),
+                       item_location=(SELECT location FROM items WHERE items.id=stock_events.item_id)"""
+            )
+            db.execute(
+                """CREATE TRIGGER stock_events_reject_update
+                   BEFORE UPDATE ON stock_events
+                   BEGIN
+                       SELECT RAISE(ABORT, 'stock_events are immutable');
+                   END"""
+            )
 
 
 def item_or_404(db: sqlite3.Connection, item_id: int) -> sqlite3.Row:
@@ -147,10 +180,17 @@ def item_or_404(db: sqlite3.Connection, item_id: int) -> sqlite3.Row:
     return row
 
 
+def text_field(data: dict, key: str, label: str, default: str = "") -> str:
+    value = data.get(key, default)
+    if not isinstance(value, str):
+        raise DomainError(f"{label} debe ser texto")
+    return value.strip()
+
+
 def create_item(db: sqlite3.Connection, data: dict) -> dict:
-    sku = str(data.get("sku", "")).strip()
-    name = str(data.get("name", "")).strip()
-    location = str(data.get("location", "")).strip()
+    sku = text_field(data, "sku", "El código")
+    name = text_field(data, "name", "El nombre")
+    location = text_field(data, "location", "La ubicación")
     if not sku or len(sku) > 40:
         raise DomainError("El código es obligatorio y debe tener 40 caracteres como máximo")
     if not name or len(name) > 120:
@@ -158,8 +198,8 @@ def create_item(db: sqlite3.Connection, data: dict) -> dict:
     if len(location) > 80:
         raise DomainError("La ubicación debe tener 80 caracteres como máximo")
     minimum_stock = data.get("minimum_stock", 0)
-    if isinstance(minimum_stock, bool) or not isinstance(minimum_stock, int) or minimum_stock < 0:
-        raise DomainError("El stock mínimo debe ser un entero igual o mayor que cero")
+    if isinstance(minimum_stock, bool) or not isinstance(minimum_stock, int) or not 0 <= minimum_stock <= MAX_SAFE_INTEGER:
+        raise DomainError(f"El stock mínimo debe ser un entero entre 0 y {MAX_SAFE_INTEGER}")
     stamp = now()
     normalized_sku = normalize_search_text(sku)
     db.execute("BEGIN IMMEDIATE")
@@ -186,18 +226,61 @@ def create_item(db: sqlite3.Connection, data: dict) -> dict:
     return get_item(db, item_id)
 
 
-def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
+def update_item_details(db: sqlite3.Connection, item_id: int, data: dict) -> dict:
+    sku = text_field(data, "sku", "El código")
+    name = text_field(data, "name", "El nombre")
+    if not sku or len(sku) > 40:
+        raise DomainError("El código es obligatorio y debe tener 40 caracteres como máximo")
+    if not name or len(name) > 120:
+        raise DomainError("El nombre es obligatorio y debe tener 120 caracteres como máximo")
+    normalized_sku = normalize_search_text(sku)
+    db.execute("BEGIN IMMEDIATE")
     try:
-        reader = csv.DictReader(io.StringIO(content), strict=True)
+        item = item_or_404(db, item_id)
+        if item["archived_at"] is not None:
+            raise DomainError("El artículo está archivado; restáuralo antes de modificarlo", 409)
+        existing_skus = db.execute("SELECT id, sku FROM items WHERE id != ?", (item_id,)).fetchall()
+        if any(normalize_search_text(row["sku"]) == normalized_sku for row in existing_skus):
+            raise DomainError("Ya existe un artículo con ese código", 409)
+        db.execute("UPDATE items SET sku=?, name=? WHERE id=?", (sku, name, item_id))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return get_item(db, item_id)
+
+
+def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
+    ignored_headers = []
+    try:
+        content = content.lstrip("\ufeff")
+        try:
+            delimiter = csv.Sniffer().sniff(content[:4096], delimiters=",;").delimiter
+        except csv.Error:
+            delimiter = ","
+        reader = csv.DictReader(io.StringIO(content), delimiter=delimiter, strict=True)
         if not reader.fieldnames:
             raise DomainError("El CSV debe incluir encabezados")
-        headers = [header.strip() if header else "" for header in reader.fieldnames]
+        original_headers = list(reader.fieldnames)
+        headers = [
+            "_".join(normalize_search_text(header.strip()).replace("-", " ").split()) if header else ""
+            for header in reader.fieldnames
+        ]
         if len(set(headers)) != len(headers):
             raise DomainError("El CSV contiene encabezados duplicados")
         reader.fieldnames = headers
         required = {"codigo", "articulo"}
         if not required.issubset(headers):
             raise DomainError("El CSV debe incluir las columnas codigo y articulo")
+        recognized_headers = required | {
+            "ubicacion", "stock_crud", "stock_eventos", "stock_minimo", "item_id",
+            "stock_bajo", "archivado", "diferencia_crud_menos_eventos", "version_eventos",
+        }
+        ignored_headers = [
+            original_headers[index].strip()
+            for index, header in enumerate(headers)
+            if header not in recognized_headers
+        ]
         prepared = []
         batch_skus = set()
         for line_number, row in enumerate(reader, start=2):
@@ -223,8 +306,8 @@ def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
                     number = int(raw_value or "0")
                 except ValueError:
                     raise DomainError(f"Fila {line_number}: {field_name} debe ser un entero no negativo")
-                if number < 0:
-                    raise DomainError(f"Fila {line_number}: {field_name} debe ser un entero no negativo")
+                if not 0 <= number <= MAX_SAFE_INTEGER:
+                    raise DomainError(f"Fila {line_number}: {field_name} debe estar entre 0 y {MAX_SAFE_INTEGER}")
                 row_values[column] = number
 
             normalized_sku = normalize_search_text(sku)
@@ -266,20 +349,26 @@ def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
             if event_stock:
                 db.execute(
                     """INSERT INTO stock_events(event_id, item_id, version, schema_version, event_type,
-                       quantity, target_stock, reason, occurred_at) VALUES (?, ?, 1, 1, 'RECEIPT', ?, NULL, ?, ?)""",
-                    (str(uuid.uuid4()), item_id, event_stock, "Stock inicial importado desde CSV", stamp),
+                       quantity, target_stock, reason, occurred_at, item_sku, item_name, item_location)
+                       VALUES (?, ?, 1, 1, 'RECEIPT', ?, NULL, ?, ?, ?, ?, ?)""",
+                    (str(uuid.uuid4()), item_id, event_stock, "Stock inicial importado desde CSV", stamp,
+                     row["sku"], row["name"], row["location"]),
                 )
                 events_created += 1
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return {"items_created": len(prepared), "events_created": events_created}
+    return {
+        "items_created": len(prepared),
+        "events_created": events_created,
+        "ignored_columns": ignored_headers,
+    }
 
 
 def get_item(db: sqlite3.Connection, item_id: int) -> dict:
     row = db.execute(
-        """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.minimum_stock, i.created_at,
+        """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.minimum_stock, i.archived_at, i.created_at,
                   COALESCE(p.quantity, 0) AS event_stock,
                   COALESCE(p.version, 0) AS version,
                   p.updated_at AS projection_updated_at
@@ -292,13 +381,15 @@ def get_item(db: sqlite3.Connection, item_id: int) -> dict:
     return dict(row)
 
 
-def list_items(db: sqlite3.Connection) -> list[dict]:
+def list_items(db: sqlite3.Connection, include_archived: bool = False) -> list[dict]:
+    archived_filter = "" if include_archived else "WHERE i.archived_at IS NULL"
     rows = db.execute(
-        """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.minimum_stock, i.created_at,
+        f"""SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.minimum_stock, i.archived_at, i.created_at,
                   COALESCE(p.quantity, 0) AS event_stock,
                   COALESCE(p.version, 0) AS version,
                   p.updated_at AS projection_updated_at
            FROM items i LEFT JOIN stock_projection p ON p.item_id = i.id
+           {archived_filter}
            ORDER BY i.name COLLATE NOCASE, i.id"""
     ).fetchall()
     return [dict(row) for row in rows]
@@ -314,12 +405,16 @@ def record_event(
     expected_version: int | None = None,
     target_stock: int | None = None,
 ) -> tuple[dict, bool]:
+    if not isinstance(event_type, str):
+        raise DomainError("Tipo de movimiento no válido")
     if event_type not in {"RECEIPT", "CONSUMPTION", "ADJUSTMENT"}:
         raise DomainError("Tipo de movimiento no válido")
-    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity == 0:
-        raise DomainError("La cantidad debe ser un entero distinto de cero")
+    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity == 0 or abs(quantity) > MAX_SAFE_INTEGER:
+        raise DomainError(f"La cantidad debe ser un entero distinto de cero, de hasta {MAX_SAFE_INTEGER} unidades")
     if event_type in {"RECEIPT", "CONSUMPTION"} and quantity < 1:
         raise DomainError("La cantidad debe ser positiva")
+    if not isinstance(reason, str):
+        raise DomainError("El motivo debe ser texto")
     reason = reason.strip()
     if not reason or len(reason) > 240:
         raise DomainError("Indica un motivo de hasta 240 caracteres")
@@ -327,7 +422,7 @@ def record_event(
 
     db.execute("BEGIN IMMEDIATE")
     try:
-        item_or_404(db, item_id)
+        item = item_or_404(db, item_id)
         existing = db.execute("SELECT * FROM stock_events WHERE event_id = ?", (event_id,)).fetchone()
         if existing:
             same_request = (
@@ -341,6 +436,8 @@ def record_event(
                 raise DomainError("La clave de idempotencia ya se usó con otros datos", 409)
             db.commit()
             return dict(existing), False
+        if item["archived_at"] is not None:
+            raise DomainError("El artículo está archivado; restáuralo antes de registrar movimientos", 409)
 
         projection = db.execute(
             "SELECT quantity, version FROM stock_projection WHERE item_id = ?", (item_id,)
@@ -354,13 +451,17 @@ def record_event(
         new_stock = current + delta
         if new_stock < 0:
             raise DomainError("El movimiento dejaría el stock por debajo de cero", 409)
+        if new_stock > MAX_SAFE_INTEGER:
+            raise DomainError(f"El movimiento superaría el máximo de {MAX_SAFE_INTEGER} unidades", 409)
 
         stamp = now()
         next_version = version + 1
         db.execute(
             """INSERT INTO stock_events(event_id, item_id, version, schema_version, event_type, quantity,
-               target_stock, reason, occurred_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)""",
-            (event_id, item_id, next_version, event_type, quantity, target_stock, reason, stamp),
+               target_stock, reason, occurred_at, item_sku, item_name, item_location)
+               VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (event_id, item_id, next_version, event_type, quantity, target_stock, reason, stamp,
+             item["sku"], item["name"], item["location"]),
         )
         db.execute(
             """INSERT INTO stock_projection(item_id, quantity, version, updated_at) VALUES (?, ?, ?, ?)
@@ -466,8 +567,10 @@ def seed_demo(db: sqlite3.Connection) -> dict:
             stamp = now()
             db.execute(
                 """INSERT INTO stock_events(event_id, item_id, version, schema_version, event_type, quantity,
-                   target_stock, reason, occurred_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)""",
-                (str(uuid.uuid4()), item_id, version, event_type, quantity, target_stock, reason, stamp),
+                   target_stock, reason, occurred_at, item_sku, item_name, item_location)
+                   VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), item_id, version, event_type, quantity, target_stock, reason, stamp,
+                 example["sku"], example["name"], example["location"]),
             )
             db.execute(
                 "UPDATE stock_projection SET quantity=?, version=?, updated_at=? WHERE item_id=?",
@@ -622,19 +725,31 @@ class Handler(BaseHTTPRequestHandler):
                     search_term = params.get("q", [""])[0].strip()
                     differences_only = params.get("differences_only", ["false"])[0]
                     low_stock_only = params.get("low_stock", ["false"])[0]
+                    archived_only = params.get("archived_only", ["false"])[0]
+                    sort_order = params.get("sort", ["name"])[0]
                     if len(search_term) > 120:
                         raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
                     if differences_only not in {"true", "false"}:
                         raise DomainError("differences_only debe ser true o false")
                     if low_stock_only not in {"true", "false"}:
                         raise DomainError("low_stock debe ser true o false")
+                    if archived_only not in {"true", "false"}:
+                        raise DomainError("archived_only debe ser true o false")
+                    order_by = {
+                        "name": "normalize_search_text(i.name), i.id",
+                        "sku": "i.sku COLLATE NOCASE, i.id",
+                        "low-stock": "CASE WHEN i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock THEN 0 ELSE 1 END, CASE WHEN i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock THEN i.minimum_stock - COALESCE(p.quantity, 0) ELSE 0 END DESC, COALESCE(p.quantity, 0), normalize_search_text(i.name), i.id",
+                        "difference": "ABS(i.crud_stock - COALESCE(p.quantity, 0)) DESC, normalize_search_text(i.name), i.id",
+                    }.get(sort_order)
+                    if order_by is None:
+                        raise DomainError("sort debe ser name, sku, low-stock o difference")
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
-                        "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos", "stock_minimo", "stock_bajo",
+                        "item_id", "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos", "stock_minimo", "stock_bajo", "archivado",
                         "diferencia_crud_menos_eventos", "version_eventos",
                     ])
-                    query = """SELECT i.sku, i.name, i.location, i.crud_stock,
+                    query = """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.archived_at,
                                   COALESCE(p.quantity, 0) AS event_stock,
                                   COALESCE(p.version, 0) AS version, i.minimum_stock
                            FROM items i LEFT JOIN stock_projection p ON p.item_id=i.id
@@ -649,17 +764,19 @@ class Handler(BaseHTTPRequestHandler):
                         clauses.append("i.crud_stock != COALESCE(p.quantity, 0)")
                     if low_stock_only == "true":
                         clauses.append("i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock")
+                    clauses.append("i.archived_at IS NOT NULL" if archived_only == "true" else "i.archived_at IS NULL")
                     if clauses:
                         query += " WHERE " + " AND ".join(clauses)
-                    query += " ORDER BY i.name COLLATE NOCASE, i.id"
+                    query += " ORDER BY " + order_by
                     rows = db.execute(query, args)
                     for row in rows:
                         writer.writerow([
-                            spreadsheet_safe_text(row["sku"]),
+                            row["id"], spreadsheet_safe_text(row["sku"]),
                             spreadsheet_safe_text(row["name"]),
                             spreadsheet_safe_text(row["location"]),
                             row["crud_stock"], row["event_stock"],
                             row["minimum_stock"], row["minimum_stock"] > 0 and row["event_stock"] < row["minimum_stock"],
+                            row["archived_at"] is not None,
                             row["crud_stock"] - row["event_stock"], row["version"],
                         ])
                     self.send_csv(output.getvalue(), "comparacion-almacen.csv")
@@ -682,8 +799,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
                     if event_type is not None and event_type not in {"RECEIPT", "CONSUMPTION", "ADJUSTMENT"}:
                         raise DomainError("Tipo de movimiento no válido")
-                    query = """SELECT e.*, i.sku, i.name AS item_name, i.location
-                               FROM stock_events e JOIN items i ON i.id=e.item_id"""
+                    query = """SELECT e.*, e.item_sku AS sku, e.item_name AS item_name,
+                                      e.item_location AS location FROM stock_events e"""
                     clauses = []
                     args: list[int | str] = []
                     if item_id is not None:
@@ -695,7 +812,7 @@ class Handler(BaseHTTPRequestHandler):
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
-                        "event_id", "fecha_utc", "codigo", "articulo", "version", "schema_version",
+                        "event_id", "fecha_utc", "item_id", "codigo", "articulo", "ubicacion_registrada", "version", "schema_version",
                         "tipo", "cantidad", "variacion_stock", "saldo_anterior",
                         "saldo_posterior", "stock_objetivo", "motivo",
                     ])
@@ -718,8 +835,8 @@ class Handler(BaseHTTPRequestHandler):
                         if to_date and event_date > to_date:
                             continue
                         writer.writerow([
-                            row["event_id"], row["occurred_at"], spreadsheet_safe_text(row["sku"]),
-                            spreadsheet_safe_text(row["item_name"]),
+                            row["event_id"], row["occurred_at"], row["item_id"], spreadsheet_safe_text(row["sku"]),
+                            spreadsheet_safe_text(row["item_name"]), spreadsheet_safe_text(row["location"]),
                             row["version"], row["schema_version"], row["event_type"], row["quantity"], delta,
                             stock_before, stock_after,
                             "" if row["target_stock"] is None else row["target_stock"],
@@ -731,18 +848,22 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/projection/status":
                     self.send_json(200, audit_projection(db))
                 elif path == "/api/items":
-                    self.send_json(200, {"items": list_items(db)})
+                    params = parse_qs(urlparse(self.path).query)
+                    include_archived = params.get("include_archived", ["false"])[0]
+                    if include_archived not in {"true", "false"}:
+                        raise DomainError("include_archived debe ser true o false")
+                    self.send_json(200, {"items": list_items(db, include_archived == "true")})
                 elif re.fullmatch(r"/api/events/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", path):
                     event_id = str(uuid.UUID(path.rsplit("/", 1)[1]))
                     row = db.execute(
-                        """SELECT e.*, i.sku, i.name AS item_name, i.location,
+                        """SELECT e.*, e.item_sku AS sku, e.item_name AS item_name,
+                                  e.item_location AS location,
                                   COALESCE((SELECT SUM(CASE
-                                      WHEN replay.event_type='RECEIPT' THEN replay.quantity
                                       WHEN replay.event_type='CONSUMPTION' THEN -replay.quantity
                                       ELSE replay.quantity END)
                                       FROM stock_events replay
                                       WHERE replay.item_id=e.item_id AND replay.id<=e.id), 0) AS stock_after
-                           FROM stock_events e JOIN items i ON i.id=e.item_id
+                           FROM stock_events e
                            WHERE e.event_id=?""",
                         (event_id,),
                     ).fetchone()
@@ -769,14 +890,15 @@ class Handler(BaseHTTPRequestHandler):
                     before_id = parse_positive_id(params["before_id"][0]) if params.get("before_id") else None
                     if limit < 1 or limit > 100:
                         raise DomainError("limit debe estar entre 1 y 100")
-                    query = """SELECT e.*, i.sku, i.name AS item_name, i.location,
-                               COALESCE((SELECT SUM(CASE
-                                   WHEN replay.event_type='RECEIPT' THEN replay.quantity
-                                   WHEN replay.event_type='CONSUMPTION' THEN -replay.quantity
-                                   ELSE replay.quantity END)
-                                   FROM stock_events replay
-                                   WHERE replay.item_id=e.item_id AND replay.id<=e.id), 0) AS stock_after
-                               FROM stock_events e JOIN items i ON i.id=e.item_id"""
+                    balance_source = EVENTS_WITH_BALANCES_SQL
+                    balance_args: list[int] = []
+                    if item_id is not None:
+                        # The window is partitioned by item_id, so filtering its source to one item preserves its balances.
+                        balance_source += " WHERE source.item_id = ?"
+                        balance_args.append(item_id)
+                    query = f"""SELECT e.*, e.item_sku AS sku, e.item_name AS item_name,
+                               e.item_location AS location
+                               FROM ({balance_source}) e"""
                     filter_clauses = []
                     filter_args: list[int | str] = []
                     if item_id is not None:
@@ -786,7 +908,7 @@ class Handler(BaseHTTPRequestHandler):
                         filter_clauses.append("e.event_type = ?")
                         filter_args.append(event_type)
                     if search_term:
-                        filter_clauses.append("(e.event_id LIKE ? ESCAPE '\\' OR normalize_search_text(e.event_type) LIKE ? ESCAPE '\\' OR normalize_search_text(i.sku) LIKE ? ESCAPE '\\' OR normalize_search_text(i.name) LIKE ? ESCAPE '\\' OR normalize_search_text(i.location) LIKE ? ESCAPE '\\' OR normalize_search_text(e.reason) LIKE ? ESCAPE '\\')")
+                        filter_clauses.append("(e.event_id LIKE ? ESCAPE '\\' OR normalize_search_text(e.event_type) LIKE ? ESCAPE '\\' OR normalize_search_text(e.item_sku) LIKE ? ESCAPE '\\' OR normalize_search_text(e.item_name) LIKE ? ESCAPE '\\' OR normalize_search_text(e.item_location) LIKE ? ESCAPE '\\' OR normalize_search_text(e.reason) LIKE ? ESCAPE '\\')")
                         pattern = like_contains(normalize_search_text(search_term))
                         filter_args.extend((pattern, pattern, pattern, pattern, pattern, pattern))
                     if from_date:
@@ -795,12 +917,12 @@ class Handler(BaseHTTPRequestHandler):
                     if to_date:
                         filter_clauses.append("substr(e.occurred_at, 1, 10) <= ?")
                         filter_args.append(to_date)
-                    matching_query = "SELECT COUNT(*) FROM stock_events e JOIN items i ON i.id=e.item_id"
+                    matching_query = "SELECT COUNT(*) FROM stock_events e"
                     if filter_clauses:
                         matching_query += " WHERE " + " AND ".join(filter_clauses)
                     matching_count = db.execute(matching_query, filter_args).fetchone()[0]
                     clauses = list(filter_clauses)
-                    args = list(filter_args)
+                    args = balance_args + list(filter_args)
                     if before_id is not None:
                         clauses.append("e.id < ?")
                         args.append(before_id)
@@ -866,8 +988,8 @@ class Handler(BaseHTTPRequestHandler):
                     event_id = normalize_event_id(data.get("event_id"))
                     if match.group(2) == "corrections":
                         target = data.get("target_stock")
-                        if isinstance(target, bool) or not isinstance(target, int) or target < 0:
-                            raise DomainError("El stock objetivo debe ser un entero igual o mayor que cero")
+                        if isinstance(target, bool) or not isinstance(target, int) or not 0 <= target <= MAX_SAFE_INTEGER:
+                            raise DomainError(f"El stock objetivo debe ser un entero entre 0 y {MAX_SAFE_INTEGER}")
                         projection = db.execute(
                             "SELECT quantity, version FROM stock_projection WHERE item_id = ?", (item_id,)
                         ).fetchone()
@@ -878,7 +1000,10 @@ class Handler(BaseHTTPRequestHandler):
                         else:
                             current = projection["quantity"]
                             correction_version = projection["version"]
-                        reason = str(data.get("reason", "")).strip()
+                        reason = data.get("reason", "")
+                        if not isinstance(reason, str):
+                            raise DomainError("El motivo debe ser texto")
+                        reason = reason.strip()
                         if event_id is not None:
                             previous = db.execute(
                                 "SELECT * FROM stock_events WHERE event_id = ?", (event_id,)
@@ -907,7 +1032,7 @@ class Handler(BaseHTTPRequestHandler):
                     if expected is not None and (isinstance(expected, bool) or not isinstance(expected, int) or expected < 0):
                         raise DomainError("expected_version debe ser un entero igual o mayor que cero")
                     result, created = record_event(
-                        db, item_id, event_type, quantity, str(data.get("reason", "")),
+                        db, item_id, event_type, quantity, data.get("reason", ""),
                         event_id, expected,
                         target if match.group(2) == "corrections" else None,
                     )
@@ -924,14 +1049,26 @@ class Handler(BaseHTTPRequestHandler):
         stock_match = re.fullmatch(r"/api/crud/items/(\d+)/stock", path)
         minimum_match = re.fullmatch(r"/api/items/(\d+)/minimum-stock", path)
         location_match = re.fullmatch(r"/api/items/(\d+)/location", path)
-        if not stock_match and not minimum_match and not location_match:
+        archive_match = re.fullmatch(r"/api/items/(\d+)/archive", path)
+        details_match = re.fullmatch(r"/api/items/(\d+)/details", path)
+        if not stock_match and not minimum_match and not location_match and not archive_match and not details_match:
             self.send_json(404, {"error": "Ruta API no encontrada"})
             return
         try:
-            match = minimum_match or stock_match or location_match
+            match = minimum_match or stock_match or location_match or archive_match or details_match
             item_id = int(match.group(1))
             data = self.body_json()
-            if location_match:
+            if details_match:
+                with connect() as db:
+                    self.send_json(200, {"item": update_item_details(db, item_id, data)})
+                return
+            if archive_match:
+                archived = data.get("archived")
+                if not isinstance(archived, bool):
+                    raise DomainError("archived debe ser true o false")
+                value = now() if archived else None
+                column = "archived_at"
+            elif location_match:
                 location = data.get("location")
                 if not isinstance(location, str) or len(location.strip()) > 80:
                     raise DomainError("La ubicación debe tener 80 caracteres como máximo")
@@ -947,15 +1084,22 @@ class Handler(BaseHTTPRequestHandler):
                 column = "crud_stock"
                 message = "El stock debe ser un entero igual o mayor que cero"
                 value = stock
-            if not location_match and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
-                raise DomainError(message)
+            if not location_match and not archive_match and (
+                isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_SAFE_INTEGER
+            ):
+                raise DomainError(f"{message}; el máximo es {MAX_SAFE_INTEGER}")
             with connect() as db:
-                item_or_404(db, item_id)
+                db.execute("BEGIN IMMEDIATE")
+                item = item_or_404(db, item_id)
+                if item["archived_at"] is not None and not archive_match:
+                    raise DomainError("El artículo está archivado; restáuralo antes de modificarlo", 409)
                 db.execute(f"UPDATE items SET {column}=? WHERE id=?", (value, item_id))
                 db.commit()
                 self.send_json(200, {"item": get_item(db, item_id)})
         except DomainError as error:
             self.send_json(error.status, {"error": str(error)})
+        except sqlite3.IntegrityError:
+            self.send_json(409, {"error": "Ya existe un artículo con ese código"})
 
 
 def parse_positive_id(value: object) -> int:

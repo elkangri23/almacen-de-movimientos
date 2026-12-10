@@ -20,6 +20,7 @@ La tabla `stock_projection` es una vista de lectura mantenida en la misma transa
 - Cada artículo tiene una versión creciente. El cliente puede enviar `expected_version`; una versión antigua se rechaza para que el cliente relea el estado.
 - La versión aparece en el historial y aumenta una vez por cada evento del artículo.
 - `version` ordena los eventos de un artículo; `schema_version` identifica cómo interpretar el formato guardado. Los eventos actuales usan el esquema `1`.
+- Cada evento conserva una instantánea del código, nombre y ubicación vigentes al registrarlo. Las consultas y exportaciones del historial usan esos datos, aunque el catálogo cambie después. En una base anterior, la migración inicializa las instantáneas de eventos existentes con los datos actuales del artículo, ya que el formato previo no guardaba etiquetas históricas.
 - `event_id` es una clave de idempotencia. Repetir la misma solicitud devuelve el evento existente; reutilizar la clave con otros datos produce un conflicto.
 - El orden canónico de reproducción es el identificador creciente del evento, asignado dentro de la transacción SQLite.
 
@@ -31,7 +32,11 @@ La tabla de inventario muestra `CRUD − eventos` por artículo. Un valor positi
 
 La ubicación y el mínimo de stock son metadatos del artículo y no cambian ninguno de los dos stocks. La ubicación se muestra en el catálogo, se puede buscar y se incluye en el CSV. El aviso de reposición se calcula sobre la proyección de eventos: se activa cuando el mínimo es mayor que cero y las unidades disponibles están por debajo de ese valor. La acción de reposición prepara una entrada hasta el mínimo, que el usuario puede revisar antes de guardarla.
 
+El código y el nombre del artículo se pueden editar en el catálogo. El cambio actualiza los datos del artículo, pero no emite un movimiento de stock; los eventos anteriores conservan el código y el nombre que tenían al registrarse.
+
 La importación CSV crea el catálogo en una única transacción. El stock CRUD importado queda como referencia mutable; el stock de eventos se inicia con un evento `RECEIPT` por artículo cuando es mayor que cero. Una fila inválida o un código duplicado cancela el lote completo.
+
+Archivar un artículo no borra el catálogo ni los eventos. Los artículos archivados se excluyen del catálogo activo y de nuevos movimientos, pero siguen disponibles en el historial y se pueden restaurar.
 
 La proyección evita reproducir todo el historial en cada lectura. Si se pierde o se daña, `POST /api/projection/rebuild` la regenera. Para un inventario pequeño, SQLite y una única transacción mantienen el ejercicio simple y consistente.
 
