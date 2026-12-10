@@ -186,6 +186,97 @@ def create_item(db: sqlite3.Connection, data: dict) -> dict:
     return get_item(db, item_id)
 
 
+def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
+    try:
+        reader = csv.DictReader(io.StringIO(content), strict=True)
+        if not reader.fieldnames:
+            raise DomainError("El CSV debe incluir encabezados")
+        headers = [header.strip() if header else "" for header in reader.fieldnames]
+        if len(set(headers)) != len(headers):
+            raise DomainError("El CSV contiene encabezados duplicados")
+        reader.fieldnames = headers
+        required = {"codigo", "articulo"}
+        if not required.issubset(headers):
+            raise DomainError("El CSV debe incluir las columnas codigo y articulo")
+        prepared = []
+        batch_skus = set()
+        for line_number, row in enumerate(reader, start=2):
+            if None in row:
+                raise DomainError(f"Fila {line_number}: hay más valores que columnas")
+            values = {key: (value or "").strip() for key, value in row.items()}
+            if not any(values.values()):
+                continue
+            sku = values.get("codigo", "")
+            name = values.get("articulo", "")
+            location = values.get("ubicacion", "")
+            if not sku or len(sku) > 40:
+                raise DomainError(f"Fila {line_number}: codigo es obligatorio y admite hasta 40 caracteres")
+            if not name or len(name) > 120:
+                raise DomainError(f"Fila {line_number}: articulo es obligatorio y admite hasta 120 caracteres")
+            if len(location) > 80:
+                raise DomainError(f"Fila {line_number}: ubicacion admite hasta 80 caracteres")
+
+            row_values = {"sku": sku, "name": name, "location": location}
+            for column, field_name in (("stock_crud", "stock_crud"), ("stock_eventos", "stock_eventos"), ("stock_minimo", "stock_minimo")):
+                raw_value = values.get(column, "")
+                try:
+                    number = int(raw_value or "0")
+                except ValueError:
+                    raise DomainError(f"Fila {line_number}: {field_name} debe ser un entero no negativo")
+                if number < 0:
+                    raise DomainError(f"Fila {line_number}: {field_name} debe ser un entero no negativo")
+                row_values[column] = number
+
+            normalized_sku = normalize_search_text(sku)
+            if normalized_sku in batch_skus:
+                raise DomainError(f"Fila {line_number}: el codigo {sku} está repetido en el CSV", 409)
+            batch_skus.add(normalized_sku)
+            prepared.append(row_values)
+            if len(prepared) > 500:
+                raise DomainError("El CSV admite un máximo de 500 artículos")
+    except csv.Error as error:
+        raise DomainError(f"CSV no válido: {error}")
+
+    if not prepared:
+        raise DomainError("El CSV no contiene artículos para importar")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        existing_skus = {
+            normalize_search_text(row["sku"])
+            for row in db.execute("SELECT sku FROM items")
+        }
+        duplicate = next((row["sku"] for row in prepared if normalize_search_text(row["sku"]) in existing_skus), None)
+        if duplicate:
+            raise DomainError(f"Ya existe un artículo con el código {duplicate}", 409)
+
+        events_created = 0
+        for row in prepared:
+            stamp = now()
+            cursor = db.execute(
+                "INSERT INTO items(sku, name, location, crud_stock, minimum_stock, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (row["sku"], row["name"], row["location"], row["stock_crud"], row["stock_minimo"], stamp),
+            )
+            item_id = cursor.lastrowid
+            event_stock = row["stock_eventos"]
+            version = 1 if event_stock else 0
+            db.execute(
+                "INSERT INTO stock_projection(item_id, quantity, version, updated_at) VALUES (?, ?, ?, ?)",
+                (item_id, event_stock, version, stamp),
+            )
+            if event_stock:
+                db.execute(
+                    """INSERT INTO stock_events(event_id, item_id, version, schema_version, event_type,
+                       quantity, target_stock, reason, occurred_at) VALUES (?, ?, 1, 1, 'RECEIPT', ?, NULL, ?, ?)""",
+                    (str(uuid.uuid4()), item_id, event_stock, "Stock inicial importado desde CSV", stamp),
+                )
+                events_created += 1
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {"items_created": len(prepared), "events_created": events_created}
+
+
 def get_item(db: sqlite3.Connection, item_id: int) -> dict:
     row = db.execute(
         """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.minimum_stock, i.created_at,
@@ -494,6 +585,17 @@ class Handler(BaseHTTPRequestHandler):
             raise DomainError("El cuerpo JSON debe ser un objeto")
         return value
 
+    def body_csv(self) -> str:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 1:
+                raise DomainError("El archivo CSV está vacío")
+            if length > 1_000_000:
+                raise DomainError("El CSV no puede superar 1 MB", 413)
+            return self.rfile.read(length).decode("utf-8-sig")
+        except (ValueError, UnicodeDecodeError):
+            raise DomainError("El archivo debe ser CSV codificado en UTF-8")
+
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path == "/" or path in {"/app.js", "/styles.css", "/inventory.css", "/history.css", "/status.css"}:
@@ -561,6 +663,12 @@ class Handler(BaseHTTPRequestHandler):
                             row["crud_stock"] - row["event_stock"], row["version"],
                         ])
                     self.send_csv(output.getvalue(), "comparacion-almacen.csv")
+                elif path == "/api/items/template.csv":
+                    output = io.StringIO(newline="")
+                    csv.writer(output).writerow([
+                        "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos", "stock_minimo",
+                    ])
+                    self.send_csv(output.getvalue(), "plantilla-articulos.csv")
                 elif path == "/api/events/export.csv":
                     params = parse_qs(urlparse(self.path).query)
                     item_id = parse_positive_id(params["item_id"][0]) if params.get("item_id") else None
@@ -727,6 +835,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/items/import.csv":
+            try:
+                content = self.body_csv()
+                with connect() as db:
+                    self.send_json(201, import_items_csv(db, content))
+            except DomainError as error:
+                self.send_json(error.status, {"error": str(error)})
+            except sqlite3.IntegrityError:
+                self.send_json(409, {"error": "El CSV entra en conflicto con los artículos existentes"})
+            return
         try:
             data = self.body_json()
             with connect() as db:

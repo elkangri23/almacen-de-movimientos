@@ -318,6 +318,36 @@ $("#item-form").addEventListener("submit", (event) => {
     (form) => ({ sku: form.get("sku"), name: form.get("name"), location: form.get("location"), minimum_stock: Number(form.get("minimum_stock")) }), "Artículo creado");
 });
 
+$("#import-items-csv").addEventListener("change", async (event) => {
+  const input = event.currentTarget;
+  const file = input.files?.[0];
+  if (!file) return;
+  if (file.size > 1_000_000) {
+    showToast("El CSV no puede superar 1 MB", true);
+    input.value = "";
+    return;
+  }
+  input.disabled = true;
+  try {
+    const result = await api("/api/items/import.csv", {
+      method: "POST",
+      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      body: await file.text(),
+    });
+    try {
+      await refresh();
+      showToast(`${result.items_created} artículos importados; ${result.events_created} stocks iniciales registrados`);
+    } catch {
+      showToast(`${result.items_created} artículos importados, pero no se pudo actualizar la vista. Recarga la página.`, true);
+    }
+  } catch (error) {
+    showToast(error.message, true);
+  } finally {
+    input.disabled = false;
+    input.value = "";
+  }
+});
+
 inventoryBody.addEventListener("change", async (event) => {
   const locationInput = event.target.closest("[data-item-location]");
   if (locationInput) {

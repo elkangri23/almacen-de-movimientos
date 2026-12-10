@@ -38,7 +38,7 @@
     <section class="workspace">
       <div class="section-heading">
         <div><div class="eyebrow">01 / INVENTARIO</div><h2>Artículos</h2></div>
-        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
+        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" type="file" accept=".csv,text/csv" hidden></label><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
       </div>
       <div class="inventory-filters">
         <label class="inventory-search-label">BUSCAR<input id="inventory-search" type="search" maxlength="120" placeholder="Nombre, código o ubicación" aria-label="Buscar artículos por nombre, código o ubicación"></label>

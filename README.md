@@ -26,7 +26,7 @@ python app.py
 4. Si el recuento físico difiere, indica el stock real en **Ajustar stock**. Se añade un evento `ADJUSTMENT` con la diferencia y el motivo.
 5. Pulsa **Reconstruir proyección** para volver a calcular el stock desde todos los eventos guardados.
 
-En un almacén vacío, **Cargar ejemplo** crea tres artículos y varios movimientos para explorar la comparación desde el primer momento. Solo aparece mientras el catálogo está vacío; SQLite guarda el escenario completo en una sola transacción.
+En un almacén vacío, **Cargar ejemplo** crea tres artículos y varios movimientos para explorar la comparación desde el primer momento. Solo aparece mientras el catálogo está vacío; SQLite guarda el escenario completo en una sola transacción. Para cargar un catálogo, descarga **Plantilla CSV**, rellena `codigo` y `articulo` y, si hace falta, `ubicacion`, `stock_crud`, `stock_eventos` y `stock_minimo`. **Importar CSV** valida todo el archivo antes de guardarlo; si una fila es inválida o un código ya existe, no importa ninguna. El stock inicial de eventos se registra como una entrada de apertura.
 
 El resumen muestra cuántos artículos tienen diferente stock entre la cifra CRUD y la reconstruida desde eventos. Cada artículo puede tener ubicación y stock mínimo, editables en la tabla; el mínimo `0` desactiva el aviso. Se marca para reposición cuando el stock de eventos es inferior al mínimo. La acción **Reponer** prepara una entrada por la diferencia hasta ese mínimo; revisa el movimiento y guárdalo desde el formulario. En el inventario puedes buscar por nombre, código o ubicación y filtrar diferencias o stock bajo; la búsqueda ignora mayúsculas y tildes.
 
@@ -42,6 +42,8 @@ La interfaz usa la misma API JSON que se puede consultar directamente:
 | `GET` | `/api/projection/status` | Comparar las existencias proyectadas con la reproducción de eventos |
 | `GET` | `/api/items` | Artículos y stocks CRUD/proyectado |
 | `GET` | `/api/items/export.csv` | Exportar la comparación; admite `q`, `differences_only=true` y `low_stock=true` |
+| `GET` | `/api/items/template.csv` | Descargar plantilla CSV para importar artículos |
+| `POST` | `/api/items/import.csv` | Importar hasta 500 artículos desde un cuerpo CSV UTF-8 (máx. 1 MB), de forma atómica |
 | `POST` | `/api/items` | Crear artículo: `{"sku":"CAFE-01","name":"Café","location":"A-01","minimum_stock":5}` |
 | `POST` | `/api/demo/seed` | Crear un escenario de ejemplo; solo funciona con el catálogo vacío |
 | `GET` | `/api/events` | Página de 50 eventos; admite `item_id`, `type`, `q`, `from`, `to`, `limit` (máx. 100) y `before_id`; devuelve cursor, total global y coincidencias filtradas |

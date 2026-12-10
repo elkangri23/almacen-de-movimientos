@@ -4,3 +4,4 @@
 .inventory-table{min-width:880px}.stock-pill.stock-low{background:#f8edeb;color:#a54f42}.stock-pill.stock-low small{color:#aa786f}
 .inventory-row-actions{white-space:nowrap}.restock-action{border:1px solid #dfe9df;border-radius:5px;background:#edf4ec;padding:6px 8px;color:#366b45;font:10px "DM Sans";cursor:pointer}.restock-action:hover{background:#e2eee1}.inventory-row-actions .row-action{margin-left:7px}
 .crud-control input[data-item-location]{width:118px;text-align:left;font:11px "DM Sans"}.inventory-table{min-width:1020px}
+.import-csv-button{position:relative;display:inline-flex;align-items:center;text-decoration:none;cursor:pointer}
