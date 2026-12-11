@@ -8,6 +8,7 @@ import io
 import os
 import re
 import sqlite3
+import tempfile
 import unicodedata
 import uuid
 from datetime import datetime, timezone
@@ -89,6 +90,26 @@ def connect() -> sqlite3.Connection:
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA busy_timeout = 10000")
     return db
+
+
+def create_database_backup() -> tuple[bytes, str]:
+    source = connect()
+    try:
+        with tempfile.TemporaryDirectory(prefix="almacen-backup-") as temporary_directory:
+            backup_path = Path(temporary_directory) / "inventory.sqlite"
+            destination = sqlite3.connect(backup_path)
+            try:
+                source.backup(destination)
+                integrity = destination.execute("PRAGMA integrity_check").fetchone()[0]
+                if integrity != "ok":
+                    raise sqlite3.DatabaseError("El backup no superó la comprobación de integridad")
+            finally:
+                destination.close()
+            payload = backup_path.read_bytes()
+    finally:
+        source.close()
+    filename = f"almacen-copia-{datetime.now(timezone.utc):%Y%m%d-%H%M%SZ}.sqlite"
+    return payload, filename
 
 
 def initialize() -> None:
@@ -250,7 +271,7 @@ def update_item_details(db: sqlite3.Connection, item_id: int, data: dict) -> dic
     return get_item(db, item_id)
 
 
-def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
+def prepare_items_csv(content: str) -> tuple[list[dict], list[str]]:
     ignored_headers = []
     try:
         content = content.lstrip("\ufeff")
@@ -322,6 +343,30 @@ def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
 
     if not prepared:
         raise DomainError("El CSV no contiene artículos para importar")
+    return prepared, ignored_headers
+
+
+def preview_items_csv(db: sqlite3.Connection, content: str) -> dict:
+    prepared, ignored_headers = prepare_items_csv(content)
+    existing_skus = {
+        normalize_search_text(row["sku"])
+        for row in db.execute("SELECT sku FROM items")
+    }
+    duplicate = next((row["sku"] for row in prepared if normalize_search_text(row["sku"]) in existing_skus), None)
+    if duplicate:
+        raise DomainError(f"Ya existe un artículo con el código {duplicate}", 409)
+    return {
+        "items_previewed": len(prepared),
+        "opening_stock_items": sum(row["stock_eventos"] > 0 for row in prepared),
+        "crud_stock_total": str(sum(row["stock_crud"] for row in prepared)),
+        "event_stock_total": str(sum(row["stock_eventos"] for row in prepared)),
+        "sample": prepared[:5],
+        "ignored_columns": ignored_headers,
+    }
+
+
+def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
+    prepared, ignored_headers = prepare_items_csv(content)
     db.execute("BEGIN IMMEDIATE")
     try:
         existing_skus = {
@@ -676,6 +721,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def send_attachment(self, payload: bytes, filename: str, content_type: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(payload)
+
     def body_json(self) -> dict:
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -701,6 +756,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/backup.sqlite":
+            try:
+                payload, filename = create_database_backup()
+            except (sqlite3.Error, OSError):
+                self.send_json(500, {"error": "No se pudo generar una copia de seguridad íntegra"})
+                return
+            self.send_attachment(payload, filename, "application/vnd.sqlite3")
+            return
         if path == "/" or path in {"/app.js", "/styles.css", "/inventory.css", "/history.css", "/status.css"}:
             name = "index.html" if path == "/" else path[1:]
             target = ROOT / "static" / name
@@ -739,10 +802,12 @@ class Handler(BaseHTTPRequestHandler):
                         "name": "normalize_search_text(i.name), i.id",
                         "sku": "i.sku COLLATE NOCASE, i.id",
                         "low-stock": "CASE WHEN i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock THEN 0 ELSE 1 END, CASE WHEN i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock THEN i.minimum_stock - COALESCE(p.quantity, 0) ELSE 0 END DESC, COALESCE(p.quantity, 0), normalize_search_text(i.name), i.id",
+                        "stock-asc": "COALESCE(p.quantity, 0), normalize_search_text(i.name), i.id",
+                        "stock-desc": "COALESCE(p.quantity, 0) DESC, normalize_search_text(i.name), i.id",
                         "difference": "ABS(i.crud_stock - COALESCE(p.quantity, 0)) DESC, normalize_search_text(i.name), i.id",
                     }.get(sort_order)
                     if order_by is None:
-                        raise DomainError("sort debe ser name, sku, low-stock o difference")
+                        raise DomainError("sort debe ser name, sku, low-stock, stock-asc, stock-desc o difference")
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
@@ -790,6 +855,7 @@ class Handler(BaseHTTPRequestHandler):
                     params = parse_qs(urlparse(self.path).query)
                     item_id = parse_positive_id(params["item_id"][0]) if params.get("item_id") else None
                     event_type = params.get("type", [None])[0]
+                    direction = params.get("direction", [None])[0]
                     search_term = params.get("q", [""])[0].strip()
                     from_date = parse_date_filter(params, "from")
                     to_date = parse_date_filter(params, "to")
@@ -799,6 +865,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
                     if event_type is not None and event_type not in {"RECEIPT", "CONSUMPTION", "ADJUSTMENT"}:
                         raise DomainError("Tipo de movimiento no válido")
+                    if direction not in {None, "in", "out"}:
+                        raise DomainError("direction debe ser in o out")
                     query = """SELECT e.*, e.item_sku AS sku, e.item_name AS item_name,
                                       e.item_location AS location FROM stock_events e"""
                     clauses = []
@@ -822,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
                         stock_before = replayed_balances.get(row["item_id"], 0)
                         stock_after = stock_before + delta
                         replayed_balances[row["item_id"]] = stock_after
+                        if (direction == "in" and delta <= 0) or (direction == "out" and delta >= 0):
+                            continue
                         if event_type is not None and row["event_type"] != event_type:
                             continue
                         if search_term and not any(
@@ -877,6 +947,7 @@ class Handler(BaseHTTPRequestHandler):
                     params = parse_qs(urlparse(self.path).query)
                     item_id = parse_positive_id(params["item_id"][0]) if params.get("item_id") else None
                     event_type = params.get("type", [None])[0]
+                    direction = params.get("direction", [None])[0]
                     search_term = params.get("q", [""])[0].strip()
                     from_date = parse_date_filter(params, "from")
                     to_date = parse_date_filter(params, "to")
@@ -886,6 +957,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
                     if event_type is not None and event_type not in {"RECEIPT", "CONSUMPTION", "ADJUSTMENT"}:
                         raise DomainError("Tipo de movimiento no válido")
+                    if direction not in {None, "in", "out"}:
+                        raise DomainError("direction debe ser in o out")
                     limit = int(params.get("limit", ["50"])[0])
                     before_id = parse_positive_id(params["before_id"][0]) if params.get("before_id") else None
                     if limit < 1 or limit > 100:
@@ -907,6 +980,9 @@ class Handler(BaseHTTPRequestHandler):
                     if event_type is not None:
                         filter_clauses.append("e.event_type = ?")
                         filter_args.append(event_type)
+                    if direction is not None:
+                        operator = "> 0" if direction == "in" else "< 0"
+                        filter_clauses.append(f"CASE WHEN e.event_type='CONSUMPTION' THEN -e.quantity ELSE e.quantity END {operator}")
                     if search_term:
                         filter_clauses.append("(e.event_id LIKE ? ESCAPE '\\' OR normalize_search_text(e.event_type) LIKE ? ESCAPE '\\' OR normalize_search_text(e.item_sku) LIKE ? ESCAPE '\\' OR normalize_search_text(e.item_name) LIKE ? ESCAPE '\\' OR normalize_search_text(e.item_location) LIKE ? ESCAPE '\\' OR normalize_search_text(e.reason) LIKE ? ESCAPE '\\')")
                         pattern = like_contains(normalize_search_text(search_term))
@@ -957,11 +1033,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path == "/api/items/import.csv":
+        if path in {"/api/items/import.csv", "/api/items/import.csv/preview"}:
             try:
                 content = self.body_csv()
                 with connect() as db:
-                    self.send_json(201, import_items_csv(db, content))
+                    if path.endswith("/preview"):
+                        self.send_json(200, preview_items_csv(db, content))
+                    else:
+                        self.send_json(201, import_items_csv(db, content))
             except DomainError as error:
                 self.send_json(error.status, {"error": str(error)})
             except sqlite3.IntegrityError:

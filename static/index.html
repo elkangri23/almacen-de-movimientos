@@ -24,11 +24,12 @@
     </section>
 
     <section class="summary-grid" aria-label="Resumen">
-      <article class="summary-card"><span class="summary-label">ARTÍCULOS</span><strong id="item-count">—</strong><span class="summary-note">en el almacén</span></article>
+      <button class="summary-card" id="all-items-card" type="button" aria-label="Mostrar todos los artículos activos" aria-pressed="false"><span class="summary-label">ARTÍCULOS</span><strong id="item-count">—</strong><span class="summary-note">en el almacén</span></button>
+      <article class="summary-card stock-total-card"><span class="summary-label">UNIDADES · EVENTOS</span><strong id="event-stock-total" aria-label="— unidades">—</strong><span class="summary-note" id="crud-stock-total">CRUD — uds.</span></article>
       <article class="summary-card"><span class="summary-label">MOVIMIENTOS</span><strong id="event-count">—</strong><span class="summary-note">eventos registrados</span></article>
-      <article class="summary-card difference-card" id="difference-card"><span class="summary-label">DIFERENCIAS</span><strong id="difference-count">—</strong><span class="summary-note" id="difference-note">artículos con stock distinto</span></article>
+      <button class="summary-card difference-card" id="difference-card" type="button" aria-label="Filtrar artículos con diferencias de stock" aria-pressed="false"><span class="summary-label">DIFERENCIAS</span><strong id="difference-count">—</strong><span class="summary-note" id="difference-note">artículos con stock distinto</span></button>
       <article class="summary-card accent-card" id="projection-card"><span class="summary-label">PROYECCIÓN</span><strong id="projection-status">Comprobando…</strong><span class="summary-note" id="projection-note">saldo comparado con el registro</span></article>
-      <article class="summary-card low-stock-card" id="low-stock-card"><span class="summary-label">STOCK BAJO</span><strong id="low-stock-count">—</strong><span class="summary-note" id="low-stock-note">artículos bajo el mínimo</span></article>
+      <button class="summary-card low-stock-card" id="low-stock-card" type="button" aria-label="Filtrar artículos por debajo del stock mínimo" aria-pressed="false"><span class="summary-label">STOCK BAJO</span><strong id="low-stock-count">—</strong><span class="summary-note" id="low-stock-note">artículos bajo el mínimo</span></button>
     </section>
     <aside class="projection-warning" id="projection-warning" role="status" hidden>
       <span id="projection-warning-text"></span>
@@ -38,14 +39,15 @@
     <section class="workspace">
       <div class="section-heading">
         <div><div class="eyebrow">01 / INVENTARIO</div><h2>Artículos</h2></div>
-        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" type="file" accept=".csv,text/csv" hidden></label><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
+        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" type="file" accept=".csv,text/csv" hidden></label><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><a class="button button-quiet" href="/api/backup.sqlite">Copia de seguridad SQLite</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
       </div>
       <div class="inventory-filters">
         <label class="inventory-search-label">BUSCAR<input id="inventory-search" type="search" maxlength="120" placeholder="Nombre, código o ubicación" aria-label="Buscar artículos por nombre, código o ubicación"></label>
-        <label class="inventory-sort-label">ORDENAR<select id="inventory-sort"><option value="name">Nombre A–Z</option><option value="sku">Código A–Z</option><option value="low-stock">Stock bajo primero</option><option value="difference">Mayor diferencia</option></select></label>
+        <label class="inventory-sort-label">ORDENAR<select id="inventory-sort"><option value="name">Nombre A–Z</option><option value="sku">Código A–Z</option><option value="low-stock">Stock bajo primero</option><option value="stock-asc">Menos unidades</option><option value="stock-desc">Más unidades</option><option value="difference">Mayor diferencia</option></select></label>
         <label class="inventory-differences-label"><input id="inventory-differences-only" type="checkbox"> Solo con diferencias</label>
         <label class="inventory-differences-label"><input id="inventory-low-stock-only" type="checkbox"> Solo stock bajo</label>
         <label class="inventory-differences-label"><input id="show-archived-items" type="checkbox"> Ver archivados</label>
+        <button class="text-button inventory-clear-button" id="clear-inventory-filters" type="button" hidden>Limpiar filtros</button>
         <span id="inventory-result-count" class="inventory-result-count" aria-live="polite"></span>
       </div>
       <p class="archive-note" id="archive-note" hidden>Artículos archivados: consulta su historial o restáuralos para volver a operar.</p>
@@ -67,6 +69,7 @@
           <label class="field field-wide">ARTÍCULO<select name="item_id" id="movement-item" required><option value="">Selecciona un artículo</option></select></label>
           <label class="field">TIPO<select name="type"><option value="RECEIPT">Entrada</option><option value="CONSUMPTION">Consumo</option></select></label>
           <label class="field">CANTIDAD<input name="quantity" type="number" min="1" max="9007199254740991" step="1" placeholder="0" required></label>
+          <p class="form-preview field-wide" id="movement-preview" aria-live="polite" hidden></p>
           <label class="field field-wide">MOTIVO<input name="reason" maxlength="240" placeholder="Compra, uso, devolución…" required></label>
           <button class="button button-green field-wide" type="submit">Guardar movimiento <span>→</span></button>
         </form>
@@ -79,14 +82,15 @@
           <label class="field field-wide">ARTÍCULO<select name="item_id" class="item-select" required><option value="">Selecciona un artículo</option></select></label>
           <label class="field">STOCK REAL<input name="target_stock" type="number" min="0" max="9007199254740991" step="1" placeholder="0" required></label>
           <label class="field">MOTIVO<input name="reason" maxlength="240" placeholder="Recuento físico…" required></label>
+          <p class="form-preview field-wide" id="correction-preview" aria-live="polite" hidden></p>
           <button class="button button-outline field-wide" type="submit">Registrar ajuste <span>→</span></button>
         </form>
       </div>
     </section>
 
-    <section class="section-heading history-heading"><div><div class="eyebrow">04 / HISTORIAL</div><h2>Últimos movimientos</h2><p id="history-result-count" class="history-result-count" aria-live="polite"></p></div><div class="history-tools"><a class="button button-quiet" id="export-csv" href="/api/events/export.csv">Exportar CSV ↓</a><label class="filter-label">ARTÍCULO<select id="history-filter"><option value="">Todos</option></select></label><label class="filter-label">TIPO<select id="event-type-filter"><option value="">Todos</option><option value="RECEIPT">Entradas</option><option value="CONSUMPTION">Consumos</option><option value="ADJUSTMENT">Ajustes</option></select></label><label class="filter-label date-label">DESDE UTC<input id="history-from" type="date"></label><label class="filter-label date-label">HASTA UTC<input id="history-to" type="date"></label><label class="filter-label search-label">BUSCAR<input id="history-search" type="search" maxlength="120" placeholder="Código, artículo, motivo o UUID"></label><label class="filter-label">POR PÁGINA<select id="history-page-size"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label><button class="button button-quiet" id="clear-history-filters" type="button" hidden>Limpiar filtros</button></div></section>
+    <section class="section-heading history-heading"><div><div class="eyebrow">04 / HISTORIAL</div><h2 id="history-heading-title" tabindex="-1">Últimos movimientos</h2><p id="history-result-count" class="history-result-count" aria-live="polite"></p></div><div class="history-tools"><a class="button button-quiet" id="export-csv" href="/api/events/export.csv">Exportar CSV ↓</a><label class="filter-label">ARTÍCULO<select id="history-filter"><option value="">Todos</option></select></label><label class="filter-label">TIPO<select id="event-type-filter"><option value="">Todos</option><option value="RECEIPT">Entradas</option><option value="CONSUMPTION">Consumos</option><option value="ADJUSTMENT">Ajustes</option></select></label><label class="filter-label">DIRECCIÓN<select id="event-direction-filter"><option value="">Todas</option><option value="in">Aumenta stock</option><option value="out">Reduce stock</option></select></label><label class="filter-label">PERIODO UTC<select id="history-range"><option value="">Personalizado</option><option value="1">Hoy</option><option value="7">Últimos 7 días</option><option value="30">Últimos 30 días</option></select></label><label class="filter-label date-label">DESDE UTC<input id="history-from" type="date"></label><label class="filter-label date-label">HASTA UTC<input id="history-to" type="date"></label><label class="filter-label search-label">BUSCAR<input id="history-search" type="search" maxlength="120" placeholder="Código, artículo, motivo o UUID"></label><label class="filter-label">POR PÁGINA<select id="history-page-size"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label><button class="button button-quiet" id="clear-history-filters" type="button" hidden>Limpiar filtros</button></div></section>
     <section class="history-list" id="history-list"><div class="empty">Todavía no hay movimientos.</div></section>
-    <div class="history-pagination"><button class="button button-quiet" id="history-more" hidden>Ver movimientos anteriores</button></div>
+    <div class="history-pagination"><button class="button button-quiet" id="history-latest" type="button" hidden>↑ Volver a los más recientes</button><button class="button button-quiet" id="history-more" hidden>Ver movimientos anteriores</button></div>
 
     <footer><span>ALMACÉN DE MOVIMIENTOS <i>·</i> PROTOTIPO DE APRENDIZAJE</span><span>SQLite <i>·</i> event log append-only</span></footer>
   </main>
@@ -100,6 +104,23 @@
       <label class="field" id="item-minimum-field">STOCK MÍNIMO<input name="minimum_stock" type="number" min="0" max="9007199254740991" step="1" value="0" required></label>
       <div class="dialog-actions"><button class="button button-quiet" type="button" id="cancel-item">Cancelar</button><button class="button button-dark" id="save-item" type="submit">Crear artículo</button></div>
     </form>
+  </dialog>
+  <dialog id="import-preview-dialog" aria-labelledby="import-preview-title">
+    <div class="dialog-card import-preview-card">
+      <button class="dialog-close" id="close-import-preview" type="button" aria-label="Cerrar previsualización">×</button>
+      <div class="eyebrow">PREVISUALIZACIÓN CSV</div>
+      <h2 id="import-preview-title">Revisar importación</h2>
+      <p id="import-preview-summary" class="import-preview-summary" aria-live="polite"></p>
+      <p id="import-preview-ignored" class="import-preview-ignored" hidden></p>
+      <p id="import-preview-hint" class="import-preview-hint"></p>
+      <div class="import-preview-table-wrap">
+        <table class="import-preview-table">
+          <thead><tr><th>CÓDIGO</th><th>ARTÍCULO</th><th>UBICACIÓN</th><th>CRUD</th><th>EVENTOS</th><th>MÍNIMO</th></tr></thead>
+          <tbody id="import-preview-rows"></tbody>
+        </table>
+      </div>
+      <div class="dialog-actions"><button class="button button-quiet" id="cancel-import-preview" type="button">Cancelar</button><button class="button button-dark" id="confirm-import-preview" type="button">Importar CSV</button></div>
+    </div>
   </dialog>
   <dialog id="event-dialog" aria-labelledby="event-detail-title">
     <div class="dialog-card event-dialog-card">
