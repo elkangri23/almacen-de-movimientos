@@ -801,6 +801,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/items/export.csv":
                     params = parse_qs(urlparse(self.path).query)
                     search_term = params.get("q", [""])[0].strip()
+                    location_filter = params.get("location", [""])[0].strip()
+                    location_missing = params.get("location_missing", ["false"])[0]
                     differences_only = params.get("differences_only", ["false"])[0]
                     low_stock_only = params.get("low_stock", ["false"])[0]
                     no_movements_only = params.get("no_movements", ["false"])[0]
@@ -808,6 +810,10 @@ class Handler(BaseHTTPRequestHandler):
                     sort_order = params.get("sort", ["name"])[0]
                     if len(search_term) > 120:
                         raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
+                    if len(location_filter) > 80:
+                        raise DomainError("La ubicación debe tener 80 caracteres como máximo")
+                    if location_missing not in {"true", "false"}:
+                        raise DomainError("location_missing debe ser true o false")
                     if differences_only not in {"true", "false"}:
                         raise DomainError("differences_only debe ser true o false")
                     if low_stock_only not in {"true", "false"}:
@@ -819,6 +825,7 @@ class Handler(BaseHTTPRequestHandler):
                     order_by = {
                         "name": "normalize_search_text(i.name), i.id",
                         "sku": "i.sku COLLATE NOCASE, i.id",
+                        "location": "CASE WHEN trim(COALESCE(i.location, '')) = '' THEN 1 ELSE 0 END, normalize_search_text(i.location), normalize_search_text(i.name), i.id",
                         "low-stock": "CASE WHEN i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock THEN 0 ELSE 1 END, CASE WHEN i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock THEN i.minimum_stock - COALESCE(p.quantity, 0) ELSE 0 END DESC, COALESCE(p.quantity, 0), normalize_search_text(i.name), i.id",
                         "stock-asc": "COALESCE(p.quantity, 0), normalize_search_text(i.name), i.id",
                         "stock-desc": "COALESCE(p.quantity, 0) DESC, normalize_search_text(i.name), i.id",
@@ -827,7 +834,7 @@ class Handler(BaseHTTPRequestHandler):
                         "archived": "i.archived_at DESC, normalize_search_text(i.name), i.id",
                     }.get(sort_order)
                     if order_by is None:
-                        raise DomainError("sort debe ser name, sku, low-stock, stock-asc, stock-desc, difference, activity o archived")
+                        raise DomainError("sort debe ser name, sku, location, low-stock, stock-asc, stock-desc, difference, activity o archived")
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
@@ -846,6 +853,11 @@ class Handler(BaseHTTPRequestHandler):
                         clauses.append("(normalize_search_text(i.sku) LIKE ? ESCAPE '\\' OR normalize_search_text(i.name) LIKE ? ESCAPE '\\' OR normalize_search_text(i.location) LIKE ? ESCAPE '\\')")
                         pattern = like_contains(normalize_search_text(search_term))
                         args.extend((pattern, pattern, pattern))
+                    if location_filter:
+                        clauses.append("normalize_search_text(trim(i.location)) = ?")
+                        args.append(normalize_search_text(location_filter))
+                    if location_missing == "true":
+                        clauses.append("trim(COALESCE(i.location, '')) = ''")
                     if differences_only == "true":
                         clauses.append("i.crud_stock != COALESCE(p.quantity, 0)")
                     if low_stock_only == "true":
@@ -918,6 +930,77 @@ class Handler(BaseHTTPRequestHandler):
                             difference, abs(difference), item["version"],
                         ])
                     self.send_csv(output.getvalue(), csv_snapshot_filename("lista-conciliacion"))
+                elif path == "/api/locations/export.csv":
+                    params = parse_qs(urlparse(self.path).query)
+                    sort_order = params.get("sort", ["location"])[0]
+                    sort_metric = {
+                        "location": None,
+                        "items": "items",
+                        "crud": "crud_stock",
+                        "stock": "event_stock",
+                        "restock": "restock_units",
+                        "differences": "difference_units",
+                    }.get(sort_order, "invalid")
+                    if sort_metric == "invalid":
+                        raise DomainError("sort debe ser location, items, crud, stock, restock o differences")
+                    location_totals = {}
+                    for item in list_items(db):
+                        label = (item["location"] or "").strip()
+                        key = normalize_search_text(label)
+                        if key not in location_totals:
+                            location_totals[key] = {
+                                "label": label or "Sin ubicación",
+                                "items": 0,
+                                "crud_stock": 0,
+                                "event_stock": 0,
+                                "different_items": 0,
+                                "difference_units": 0,
+                                "low_stock_items": 0,
+                                "restock_units": 0,
+                            }
+                        totals = location_totals[key]
+                        totals["items"] += 1
+                        totals["crud_stock"] += item["crud_stock"]
+                        totals["event_stock"] += item["event_stock"]
+                        difference = item["crud_stock"] - item["event_stock"]
+                        if difference:
+                            totals["different_items"] += 1
+                            totals["difference_units"] += abs(difference)
+                        if item["minimum_stock"] > 0 and item["event_stock"] < item["minimum_stock"]:
+                            totals["low_stock_items"] += 1
+                            totals["restock_units"] += item["minimum_stock"] - item["event_stock"]
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow([
+                        "ubicacion", "articulos", "stock_crud_total", "stock_eventos_total",
+                        "diferencia_neta_crud_menos_eventos", "articulos_con_diferencia",
+                        "unidades_por_conciliar", "articulos_stock_bajo", "unidades_por_reponer",
+                    ])
+                    def location_sort_key(entry):
+                        key, totals = entry
+                        if sort_metric is None:
+                            return (not key, key)
+                        return (-totals[sort_metric], not key, key)
+
+                    for key, totals in sorted(location_totals.items(), key=location_sort_key):
+                        writer.writerow([
+                            spreadsheet_safe_text(totals["label"]), totals["items"], totals["crud_stock"],
+                            totals["event_stock"], totals["crud_stock"] - totals["event_stock"],
+                            totals["different_items"], totals["difference_units"],
+                            totals["low_stock_items"], totals["restock_units"],
+                        ])
+                    all_items = sum(totals["items"] for totals in location_totals.values())
+                    all_crud_stock = sum(totals["crud_stock"] for totals in location_totals.values())
+                    all_event_stock = sum(totals["event_stock"] for totals in location_totals.values())
+                    writer.writerow([
+                        "TOTAL ACTIVO", all_items, all_crud_stock, all_event_stock,
+                        all_crud_stock - all_event_stock,
+                        sum(totals["different_items"] for totals in location_totals.values()),
+                        sum(totals["difference_units"] for totals in location_totals.values()),
+                        sum(totals["low_stock_items"] for totals in location_totals.values()),
+                        sum(totals["restock_units"] for totals in location_totals.values()),
+                    ])
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("resumen-ubicaciones"))
                 elif path == "/api/items/template.csv":
                     output = io.StringIO(newline="")
                     csv.writer(output).writerow([

@@ -2,6 +2,8 @@ const $ = (selector) => document.querySelector(selector);
 const inventoryBody = $("#inventory-body");
 const historyList = $("#history-list");
 let items = [];
+let itemsLoaded = false;
+let pendingInventoryLocationFilter = "";
 let toastTimer;
 let historyCursor = null;
 let historySearchTimer;
@@ -20,7 +22,16 @@ function restoreInventoryView() {
     const saved = JSON.parse(localStorage.getItem(inventoryViewKey) || "null");
     if (!saved || typeof saved !== "object") return;
     if (typeof saved.search === "string") $("#inventory-search").value = saved.search.slice(0, 120);
-    if (["name", "sku", "low-stock", "stock-asc", "stock-desc", "difference", "activity", "archived"].includes(saved.sort)) $("#inventory-sort").value = saved.sort;
+    if (["location", "items", "crud", "stock", "restock", "differences"].includes(saved.locationSummarySort)) $("#location-summary-sort").value = saved.locationSummarySort;
+    if (typeof saved.location === "string") {
+      const savedLocation = saved.location.slice(0, 85);
+      if (saved.locationFilterVersion === 2) {
+        pendingInventoryLocationFilter = savedLocation === "missing" || savedLocation.startsWith("loc:") ? savedLocation : "";
+      } else {
+        pendingInventoryLocationFilter = savedLocation ? `loc:${normalizeText(savedLocation)}` : "";
+      }
+    }
+    if (["name", "sku", "location", "low-stock", "stock-asc", "stock-desc", "difference", "activity", "archived"].includes(saved.sort)) $("#inventory-sort").value = saved.sort;
     if (typeof saved.differencesOnly === "boolean") $("#inventory-differences-only").checked = saved.differencesOnly;
     if (typeof saved.lowStockOnly === "boolean") $("#inventory-low-stock-only").checked = saved.lowStockOnly;
     if (typeof saved.noMovementsOnly === "boolean") $("#inventory-no-movements-only").checked = saved.noMovementsOnly;
@@ -32,6 +43,9 @@ function saveInventoryView() {
   try {
     localStorage.setItem(inventoryViewKey, JSON.stringify({
       search: $("#inventory-search").value,
+      location: $("#inventory-location-filter").value || pendingInventoryLocationFilter,
+      locationFilterVersion: 2,
+      locationSummarySort: $("#location-summary-sort").value,
       sort: $("#inventory-sort").value,
       differencesOnly: $("#inventory-differences-only").checked,
       lowStockOnly: $("#inventory-low-stock-only").checked,
@@ -44,6 +58,7 @@ function saveInventoryView() {
 function prepareActiveCatalogView() {
   $("#show-archived-items").checked = false;
   $("#inventory-search").value = "";
+  $("#inventory-location-filter").value = "";
   $("#inventory-differences-only").checked = false;
   $("#inventory-low-stock-only").checked = false;
   $("#inventory-no-movements-only").checked = false;
@@ -168,11 +183,116 @@ function escapeHtml(value) {
 }
 
 function normalizeText(value) {
-  return String(value).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es");
+  return String(value).normalize("NFKD").replace(/\p{M}/gu, "").toLocaleLowerCase("es").replace(/ß/g, "ss").replace(/ς/g, "σ");
+}
+
+function summarizeLocations(sourceItems) {
+  const locations = new Map();
+  sourceItems.forEach((item) => {
+    const label = (item.location || "").trim();
+    const key = normalizeText(label);
+    if (!locations.has(key)) {
+      locations.set(key, {
+        key,
+        label: label || "Sin ubicación",
+        items: 0,
+        crudStock: 0n,
+        eventStock: 0n,
+        differentItems: 0,
+        differenceUnits: 0n,
+        lowStockItems: 0,
+        restockUnits: 0n,
+      });
+    }
+    const summary = locations.get(key);
+    const crudStock = BigInt(item.crud_stock);
+    const eventStock = BigInt(item.event_stock);
+    const difference = crudStock - eventStock;
+    summary.items += 1;
+    summary.crudStock += crudStock;
+    summary.eventStock += eventStock;
+    if (difference) {
+      summary.differentItems += 1;
+      summary.differenceUnits += difference < 0n ? -difference : difference;
+    }
+    if (item.minimum_stock > 0 && item.event_stock < item.minimum_stock) {
+      summary.lowStockItems += 1;
+      summary.restockUnits += BigInt(item.minimum_stock - item.event_stock);
+    }
+  });
+  return [...locations.values()].sort((a, b) => Number(!a.key) - Number(!b.key) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
+function renderLocationSummary() {
+  const activeItems = items.filter((item) => !item.archived_at);
+  const summaries = summarizeLocations(activeItems);
+  const sortMode = $("#location-summary-sort").value;
+  updateLocationSummaryExportLinks();
+  const byLocation = (a, b) => Number(!a.key) - Number(!b.key) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  summaries.sort((a, b) => {
+    let order = 0;
+    if (sortMode === "items") order = b.items - a.items;
+    if (sortMode === "crud") order = b.crudStock === a.crudStock ? 0 : b.crudStock > a.crudStock ? 1 : -1;
+    if (sortMode === "stock") order = b.eventStock === a.eventStock ? 0 : b.eventStock > a.eventStock ? 1 : -1;
+    if (sortMode === "restock") order = b.restockUnits === a.restockUnits ? 0 : b.restockUnits > a.restockUnits ? 1 : -1;
+    if (sortMode === "differences") order = b.differenceUnits === a.differenceUnits ? 0 : b.differenceUnits > a.differenceUnits ? 1 : -1;
+    return order || byLocation(a, b);
+  });
+  const sortHeaderId = {
+    location: "location-summary-sort-location",
+    items: "location-summary-sort-items",
+    crud: "location-summary-sort-crud",
+    stock: "location-summary-sort-stock",
+    restock: "location-summary-sort-restock",
+    differences: "location-summary-sort-differences",
+  }[sortMode];
+  document.querySelectorAll("#location-summary-dialog thead th").forEach((header) => header.removeAttribute("aria-sort"));
+  $(`#${sortHeaderId}`).setAttribute("aria-sort", sortMode === "location" ? "ascending" : "descending");
+  const total = summaries.reduce((result, summary) => ({
+    items: result.items + summary.items,
+    crudStock: result.crudStock + summary.crudStock,
+    eventStock: result.eventStock + summary.eventStock,
+    differentItems: result.differentItems + summary.differentItems,
+    differenceUnits: result.differenceUnits + summary.differenceUnits,
+    lowStockItems: result.lowStockItems + summary.lowStockItems,
+    restockUnits: result.restockUnits + summary.restockUnits,
+  }), {
+    items: 0, crudStock: 0n, eventStock: 0n, differentItems: 0,
+    differenceUnits: 0n, lowStockItems: 0, restockUnits: 0n,
+  });
+  $("#location-summary-rows").innerHTML = summaries.map((summary) => `<tr>
+    <td><button class="location-summary-link" type="button" data-location-summary-filter="${summary.key ? `loc:${escapeHtml(summary.key)}` : "missing"}" aria-label="Ver artículos de ${escapeHtml(summary.label)}">${escapeHtml(summary.label)}</button></td><td>${formatInteger(summary.items)}</td>
+    <td>${summary.crudStock.toLocaleString("es-ES")}</td><td>${summary.eventStock.toLocaleString("es-ES")}</td>
+    <td>${renderLocationDifference(summary.crudStock, summary.eventStock)}</td>
+    <td><button class="location-summary-link" type="button" data-location-summary-filter="${summary.key ? `loc:${escapeHtml(summary.key)}` : "missing"}" data-summary-condition="differences" aria-label="Ver ${formatInteger(summary.differentItems)} artículos con diferencias en ${escapeHtml(summary.label)}" ${summary.differentItems ? "" : "disabled"}>${formatInteger(summary.differentItems)}</button></td><td>${summary.differenceUnits.toLocaleString("es-ES")}</td>
+    <td><button class="location-summary-link" type="button" data-location-summary-filter="${summary.key ? `loc:${escapeHtml(summary.key)}` : "missing"}" data-summary-condition="low-stock" aria-label="Ver ${formatInteger(summary.lowStockItems)} artículos bajo el mínimo en ${escapeHtml(summary.label)}" ${summary.lowStockItems ? "" : "disabled"}>${formatInteger(summary.lowStockItems)}</button></td><td>${summary.restockUnits.toLocaleString("es-ES")}</td>
+  </tr>`).join("");
+  $("#location-summary-total").innerHTML = `<tr>
+    <td>Total activo</td><td>${formatInteger(total.items)}</td>
+    <td>${total.crudStock.toLocaleString("es-ES")}</td><td>${total.eventStock.toLocaleString("es-ES")}</td>
+    <td>${renderLocationDifference(total.crudStock, total.eventStock)}</td>
+    <td>${formatInteger(total.differentItems)}</td><td>${total.differenceUnits.toLocaleString("es-ES")}</td>
+    <td>${formatInteger(total.lowStockItems)}</td><td>${total.restockUnits.toLocaleString("es-ES")}</td>
+  </tr>`;
+  if (!$("#location-summary-dialog").open) $("#location-summary-dialog").showModal();
 }
 
 function formatInteger(value) {
   return value.toLocaleString("es-ES");
+}
+
+function updateLocationSummaryExportLinks() {
+  const query = new URLSearchParams({ sort: $("#location-summary-sort").value }).toString();
+  const href = `/api/locations/export.csv?${query}`;
+  $("#location-summary-export-csv").href = href;
+  $("#location-summary-download").href = href;
+}
+
+function renderLocationDifference(crudStock, eventStock) {
+  const difference = crudStock - eventStock;
+  const kind = difference === 0n ? "same" : difference > 0n ? "positive" : "negative";
+  const text = `${difference > 0n ? "+" : ""}${difference.toLocaleString("es-ES")}`;
+  return `<span class="difference-pill ${kind}">${text}</span>`;
 }
 
 function formatStockDifference(item, eventStock) {
@@ -334,17 +454,47 @@ function updateCorrectionPreview() {
 }
 
 function renderItems() {
-  saveInventoryView();
   const activeItems = items.filter((item) => !item.archived_at);
   const archivedItems = items.filter((item) => item.archived_at);
   const showArchived = $("#show-archived-items").checked;
   const catalogItems = showArchived ? archivedItems : activeItems;
+  const selectedLocation = $("#inventory-location-filter").value || pendingInventoryLocationFilter;
+  const locations = new Map();
+  let unassignedLocationCount = 0;
+  let unassignedLocationStock = 0n;
+  let catalogLocationStock = 0n;
+  catalogItems.forEach((item) => {
+    const label = (item.location || "").trim();
+    const key = normalizeText(label);
+    const stock = BigInt(item.event_stock);
+    catalogLocationStock += stock;
+    if (!key) {
+      unassignedLocationCount += 1;
+      unassignedLocationStock += stock;
+      return;
+    }
+    const location = locations.get(key);
+    if (location) {
+      location.count += 1;
+      location.stock += stock;
+    } else locations.set(key, { label, count: 1, stock });
+  });
+  $("#inventory-location-filter").innerHTML = `<option value="">Todas · ${formatInteger(catalogItems.length)} art. · ${catalogLocationStock.toLocaleString("es-ES")} uds.</option>${unassignedLocationCount ? `<option value="missing">Sin ubicación · ${formatInteger(unassignedLocationCount)} art. · ${unassignedLocationStock.toLocaleString("es-ES")} uds.</option>` : ""}${[...locations]
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, location]) => `<option value="loc:${escapeHtml(key)}">${escapeHtml(location.label)} · ${formatInteger(location.count)} art. · ${location.stock.toLocaleString("es-ES")} uds.</option>`)
+    .join("")}`;
+  const selectedLocationKey = selectedLocation.startsWith("loc:") ? selectedLocation.slice(4) : "";
+  $("#inventory-location-filter").value = selectedLocation === "missing" && unassignedLocationCount > 0
+    ? "missing"
+    : locations.has(selectedLocationKey) ? `loc:${selectedLocationKey}` : "";
+  if (itemsLoaded) pendingInventoryLocationFilter = "";
+  saveInventoryView();
   const itemsWithoutMovements = catalogItems.filter((item) => !item.last_event_at).length;
   $("#inventory-no-movements-count").textContent = `(${itemsWithoutMovements})`;
   $("#inventory-no-movements-label").hidden = catalogItems.length === 0;
   $("#archived-item-count").textContent = `(${archivedItems.length})`;
   $("#archived-items-filter-label").hidden = archivedItems.length === 0;
-  const hasInventoryFilters = $("#inventory-search").value.trim() || $("#inventory-differences-only").checked || $("#inventory-low-stock-only").checked || $("#inventory-no-movements-only").checked;
+  const hasInventoryFilters = $("#inventory-search").value.trim() || $("#inventory-location-filter").value || $("#inventory-differences-only").checked || $("#inventory-low-stock-only").checked || $("#inventory-no-movements-only").checked;
   $("#item-count").textContent = activeItems.length;
   $("#all-items-card").setAttribute("aria-pressed", String(!showArchived && !hasInventoryFilters));
   $("#clear-inventory-filters").hidden = !showArchived && !hasInventoryFilters;
@@ -360,6 +510,14 @@ function renderItems() {
   crudStockTotal.textContent = `CRUD ${totalCrudStock.toLocaleString("es-ES", { notation: "compact", maximumFractionDigits: 1 })} uds.`;
   crudStockTotal.title = `${totalCrudStockExact} unidades según CRUD`;
   $("#demo-seed").hidden = items.length > 0;
+  const locationCount = new Set(activeItems.map((item) => normalizeText((item.location || "").trim()))).size;
+  $("#location-summary-button").hidden = activeItems.length === 0;
+  $("#location-summary-button").textContent = `Ver resumen por ubicación · ${locationCount}`;
+  const locationSummaryExport = $("#location-summary-export-csv");
+  locationSummaryExport.hidden = activeItems.length === 0;
+  locationSummaryExport.textContent = `Resumen de ubicaciones CSV · ${locationCount}`;
+  locationSummaryExport.title = `${locationCount} ubicaciones, incluida la ubicación vacía si existe`;
+  updateLocationSummaryExportLinks();
   const differenceItems = activeItems.filter((item) => item.crud_stock !== item.event_stock);
   const differenceCount = differenceItems.length;
   const differenceUnits = differenceItems.reduce((total, item) => {
@@ -428,6 +586,9 @@ function renderItems() {
     return;
   }
   const search = normalizeText($("#inventory-search").value.trim());
+  const selectedLocationFilter = $("#inventory-location-filter").value;
+  const missingLocationOnly = selectedLocationFilter === "missing";
+  const locationFilter = selectedLocationFilter.startsWith("loc:") ? selectedLocationFilter.slice(4) : "";
   const differencesOnly = $("#inventory-differences-only").checked;
   const lowStockOnly = $("#inventory-low-stock-only").checked;
   const noMovementsOnly = $("#inventory-no-movements-only").checked;
@@ -437,7 +598,8 @@ function renderItems() {
     const hasDifference = item.crud_stock !== item.event_stock;
     const isLowStock = item.minimum_stock > 0 && item.event_stock < item.minimum_stock;
     const hasNoMovements = !item.last_event_at;
-    return matchesSearch && (!differencesOnly || hasDifference) && (!lowStockOnly || isLowStock) && (!noMovementsOnly || hasNoMovements);
+    const hasMissingLocation = !normalizeText(item.location || "").trim();
+    return matchesSearch && (!missingLocationOnly || hasMissingLocation) && (!locationFilter || normalizeText(item.location || "").trim() === locationFilter) && (!differencesOnly || hasDifference) && (!lowStockOnly || isLowStock) && (!noMovementsOnly || hasNoMovements);
   }).sort((a, b) => {
     const aName = normalizeText(a.name);
     const bName = normalizeText(b.name);
@@ -446,6 +608,12 @@ function renderItems() {
       const aSku = a.sku.replace(/[A-Z]/g, (char) => char.toLowerCase());
       const bSku = b.sku.replace(/[A-Z]/g, (char) => char.toLowerCase());
       return aSku < bSku ? -1 : aSku > bSku ? 1 : 0;
+    }
+    if (sortMode === "location") {
+      const aLocation = normalizeText(a.location || "");
+      const bLocation = normalizeText(b.location || "");
+      const byLocation = aLocation < bLocation ? -1 : aLocation > bLocation ? 1 : 0;
+      return Number(!aLocation) - Number(!bLocation) || byLocation || byName;
     }
     if (sortMode === "low-stock") {
       const aLow = a.minimum_stock > 0 && a.event_stock < a.minimum_stock;
@@ -543,6 +711,7 @@ function updateExportLink() {
 
 function updateInventoryExportLink() {
   const searchTerm = $("#inventory-search").value.trim();
+  const selectedLocation = $("#inventory-location-filter").value;
   const differencesOnly = $("#inventory-differences-only").checked;
   const lowStockOnly = $("#inventory-low-stock-only").checked;
   const noMovementsOnly = $("#inventory-no-movements-only").checked;
@@ -551,6 +720,8 @@ function updateInventoryExportLink() {
   const params = new URLSearchParams();
   params.set("sort", sortOrder);
   if (searchTerm) params.set("q", searchTerm);
+  if (selectedLocation === "missing") params.set("location_missing", "true");
+  else if (selectedLocation.startsWith("loc:")) params.set("location", selectedLocation.slice(4));
   if (differencesOnly) params.set("differences_only", "true");
   if (lowStockOnly) params.set("low_stock", "true");
   if (noMovementsOnly) params.set("no_movements", "true");
@@ -710,6 +881,7 @@ async function refreshData(requestId) {
   ]);
   if (requestId !== dataRefreshRequestId) return;
   items = result;
+  itemsLoaded = true;
   const projectionCard = $("#projection-card");
   const hasInvalidSequence = projection.mismatches.some((item) => !item.version_sequence_valid);
   projectionCard.classList.toggle("projection-alert", !projection.consistent);
@@ -1242,6 +1414,34 @@ inventoryBody.addEventListener("click", async (event) => {
 });
 
 $("#inventory-search").addEventListener("input", renderItems);
+$("#inventory-location-filter").addEventListener("change", renderItems);
+$("#location-summary-button").addEventListener("click", renderLocationSummary);
+$("#location-summary-sort").addEventListener("change", () => {
+  saveInventoryView();
+  renderLocationSummary();
+});
+$("#location-summary-rows").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-location-summary-filter]");
+  if (!button) return;
+  const condition = button.dataset.summaryCondition;
+  const locationFilter = button.dataset.locationSummaryFilter;
+  $("#show-archived-items").checked = false;
+  if (condition) {
+    $("#inventory-search").value = "";
+    $("#inventory-differences-only").checked = condition === "differences";
+    $("#inventory-low-stock-only").checked = condition === "low-stock";
+    $("#inventory-no-movements-only").checked = false;
+  }
+  $("#location-summary-dialog").close();
+  renderItems();
+  $("#inventory-location-filter").value = locationFilter;
+  renderItems();
+  $("#inventory-location-filter").focus({ preventScroll: true });
+  scrollToElement(document.querySelector(".workspace"));
+});
+document.querySelectorAll("[data-close-location-summary]").forEach((button) => {
+  button.addEventListener("click", () => $("#location-summary-dialog").close());
+});
 $("#inventory-search").addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || !event.currentTarget.value) return;
   event.preventDefault();

@@ -42,11 +42,12 @@
     <section class="workspace">
       <div class="section-heading">
         <div><div class="eyebrow">01 / INVENTARIO</div><h2 id="inventory-heading" tabindex="-1">Artículos</h2></div>
-        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><button class="button button-quiet" id="refresh-data-button" type="button">↻ Actualizar datos</button><span id="data-refresh-status" class="data-refresh-status" role="status" aria-live="polite">Consultando…</span><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="import-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="difference-export-csv" href="/api/items/differences.csv" hidden>Lista de conciliación CSV</a><a class="button button-quiet" id="restock-export-csv" href="/api/items/restock.csv" hidden>Lista de reposición CSV</a><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><a class="button button-quiet" href="/api/backup.sqlite">Copia de seguridad SQLite</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
+        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><button class="button button-quiet" id="refresh-data-button" type="button">↻ Actualizar datos</button><span id="data-refresh-status" class="data-refresh-status" role="status" aria-live="polite">Consultando…</span><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="import-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="difference-export-csv" href="/api/items/differences.csv" hidden>Lista de conciliación CSV</a><a class="button button-quiet" id="restock-export-csv" href="/api/items/restock.csv" hidden>Lista de reposición CSV</a><button class="button button-quiet" id="location-summary-button" type="button" hidden>Ver resumen por ubicación</button><a class="button button-quiet" id="location-summary-export-csv" href="/api/locations/export.csv" hidden>Resumen de ubicaciones CSV</a><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><a class="button button-quiet" href="/api/backup.sqlite">Copia de seguridad SQLite</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
       </div>
       <div class="inventory-filters">
         <label class="inventory-search-label">BUSCAR <kbd class="inventory-shortcut-key" aria-hidden="true">/</kbd><input id="inventory-search" type="search" maxlength="120" placeholder="Nombre, código o ubicación" aria-label="Buscar artículos por nombre, código o ubicación" aria-keyshortcuts="/ Escape"></label>
-        <label class="inventory-sort-label">ORDENAR<select id="inventory-sort"><option value="name">Nombre A–Z</option><option value="sku">Código A–Z</option><option value="low-stock">Stock bajo primero</option><option value="stock-asc">Menos unidades</option><option value="stock-desc">Más unidades</option><option value="difference">Mayor diferencia</option><option value="activity">Último movimiento reciente</option><option value="archived">Archivo más reciente</option></select></label>
+        <label class="inventory-sort-label">UBICACIÓN<select id="inventory-location-filter"><option value="">Todas</option></select></label>
+        <label class="inventory-sort-label">ORDENAR<select id="inventory-sort"><option value="name">Nombre A–Z</option><option value="sku">Código A–Z</option><option value="location">Ubicación A–Z</option><option value="low-stock">Stock bajo primero</option><option value="stock-asc">Menos unidades</option><option value="stock-desc">Más unidades</option><option value="difference">Mayor diferencia</option><option value="activity">Último movimiento reciente</option><option value="archived">Archivo más reciente</option></select></label>
         <label class="inventory-differences-label"><input id="inventory-differences-only" type="checkbox"> Solo con diferencias</label>
         <label class="inventory-differences-label"><input id="inventory-low-stock-only" type="checkbox"> Solo stock bajo</label>
         <label class="inventory-differences-label" id="inventory-no-movements-label"><input id="inventory-no-movements-only" type="checkbox"> Sin movimientos <span id="inventory-no-movements-count">(0)</span></label>
@@ -145,6 +146,23 @@
         <div class="event-detail-full-id"><dt>UUID</dt><dd id="event-detail-id"></dd></div>
       </dl>
       <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-event-dialog>Cerrar</button></div>
+    </div>
+  </dialog>
+  <dialog id="location-summary-dialog" aria-labelledby="location-summary-title">
+    <div class="dialog-card location-summary-card">
+      <button class="dialog-close" type="button" data-close-location-summary aria-label="Cerrar resumen de ubicaciones">×</button>
+      <div class="eyebrow">RESUMEN DE EXISTENCIAS</div>
+      <h2 id="location-summary-title">Stock por ubicación</h2>
+      <p class="import-preview-summary">Totales de artículos activos. Las ubicaciones se agrupan sin distinguir mayúsculas ni tildes.</p>
+      <label class="filter-label location-summary-sort-label">ORDENAR<select id="location-summary-sort"><option value="location">Ubicación A–Z</option><option value="items">Más artículos</option><option value="crud">Más stock CRUD</option><option value="stock">Más unidades según eventos</option><option value="restock">Más por reponer</option><option value="differences">Más por conciliar</option></select></label>
+      <div class="location-summary-table-wrap">
+        <table class="import-preview-table location-summary-table">
+          <thead><tr><th id="location-summary-sort-location">UBICACIÓN</th><th id="location-summary-sort-items">ARTÍCULOS</th><th id="location-summary-sort-crud">CRUD</th><th id="location-summary-sort-stock">EVENTOS</th><th>DIFERENCIA NETA</th><th>CON DIFERENCIAS</th><th id="location-summary-sort-differences">POR CONCILIAR</th><th>BAJO MÍNIMO</th><th id="location-summary-sort-restock">POR REPONER</th></tr></thead>
+          <tbody id="location-summary-rows"></tbody>
+          <tfoot id="location-summary-total"></tfoot>
+        </table>
+      </div>
+      <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-location-summary>Cerrar</button><a class="button button-dark" id="location-summary-download" href="/api/locations/export.csv?sort=location">Descargar CSV</a></div>
     </div>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
