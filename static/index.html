@@ -42,7 +42,7 @@
     <section class="workspace">
       <div class="section-heading">
         <div><div class="eyebrow">01 / INVENTARIO</div><h2 id="inventory-heading" tabindex="-1">Artículos</h2></div>
-        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><button class="button button-quiet" id="refresh-data-button" type="button">↻ Actualizar datos</button><span id="data-refresh-status" class="data-refresh-status" role="status" aria-live="polite">Consultando…</span><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="import-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="difference-export-csv" href="/api/items/differences.csv" hidden>Lista de conciliación CSV</a><a class="button button-quiet" id="restock-export-csv" href="/api/items/restock.csv" hidden>Lista de reposición CSV</a><button class="button button-quiet" id="location-summary-button" type="button" hidden>Ver resumen por ubicación</button><a class="button button-quiet" id="location-summary-export-csv" href="/api/locations/export.csv" hidden>Resumen de ubicaciones CSV</a><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><a class="button button-quiet" href="/api/backup.sqlite">Copia de seguridad SQLite</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
+        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><button class="button button-quiet" id="refresh-data-button" type="button">↻ Actualizar datos</button><span id="data-refresh-status" class="data-refresh-status" role="status" aria-live="polite">Consultando…</span><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="import-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="difference-export-csv" href="/api/items/differences.csv" hidden>Lista de conciliación CSV</a><a class="button button-quiet" id="restock-export-csv" href="/api/items/restock.csv" hidden>Lista de reposición CSV</a><button class="button button-quiet" id="location-summary-button" type="button" hidden>Ver resumen por ubicación</button><a class="button button-quiet" id="location-summary-export-csv" href="/api/locations/export.csv" hidden>Resumen de ubicaciones CSV</a><a class="button button-quiet" id="count-sheet-export-csv" href="/api/items/count-sheet.csv" hidden>Hoja de recuento CSV</a><span id="count-sheet-limit-note" class="data-refresh-status" role="status" aria-live="polite" hidden></span><label class="button button-quiet import-csv-button" id="count-sheet-import-label" for="count-sheet-import" hidden>Importar recuento CSV<input id="count-sheet-import" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="count-sheet-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><a class="button button-quiet" href="/api/backup.sqlite">Copia de seguridad SQLite</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
       </div>
       <div class="inventory-filters">
         <label class="inventory-search-label">BUSCAR <kbd class="inventory-shortcut-key" aria-hidden="true">/</kbd><input id="inventory-search" type="search" maxlength="120" placeholder="Nombre, código o ubicación" aria-label="Buscar artículos por nombre, código o ubicación" aria-keyshortcuts="/ Escape"></label>
@@ -127,6 +127,22 @@
       <div class="dialog-actions"><button class="button button-quiet" id="cancel-import-preview" type="button">Cancelar</button><button class="button button-dark" id="confirm-import-preview" type="button">Importar CSV</button></div>
     </div>
   </dialog>
+  <dialog id="count-sheet-preview-dialog" aria-labelledby="count-sheet-preview-title">
+    <div class="dialog-card import-preview-card">
+      <button class="dialog-close" id="close-count-sheet-preview" type="button" aria-label="Cerrar vista previa del recuento">×</button>
+      <div class="eyebrow">VISTA PREVIA DE RECUENTO</div>
+      <h2 id="count-sheet-preview-title">Confirmar ajustes físicos</h2>
+      <p id="count-sheet-preview-summary" class="import-preview-summary" aria-live="polite"></p>
+      <p id="count-sheet-preview-hint" class="import-preview-hint"></p>
+      <div class="import-preview-table-wrap">
+        <table class="import-preview-table">
+          <thead><tr><th>UBICACIÓN</th><th>CÓDIGO</th><th>ARTÍCULO</th><th>STOCK ACTUAL</th><th>MÍNIMO</th><th>RECUENTO</th><th>DIFERENCIA</th><th>ESTADO</th><th>MOTIVO</th></tr></thead>
+          <tbody id="count-sheet-preview-rows"></tbody>
+        </table>
+      </div>
+      <div class="dialog-actions"><button class="button button-quiet" id="cancel-count-sheet-preview" type="button">Cancelar</button><button class="button button-dark" id="confirm-count-sheet-import" type="button">Registrar ajustes</button></div>
+    </div>
+  </dialog>
   <dialog id="event-dialog" aria-labelledby="event-detail-title">
     <div class="dialog-card event-dialog-card">
       <button class="dialog-close" type="button" data-close-event-dialog aria-label="Cerrar">×</button>
@@ -154,10 +170,10 @@
       <div class="eyebrow">RESUMEN DE EXISTENCIAS</div>
       <h2 id="location-summary-title">Stock por ubicación</h2>
       <p class="import-preview-summary">Totales de artículos activos. Las ubicaciones se agrupan sin distinguir mayúsculas ni tildes.</p>
-      <label class="filter-label location-summary-sort-label">ORDENAR<select id="location-summary-sort"><option value="location">Ubicación A–Z</option><option value="items">Más artículos</option><option value="crud">Más stock CRUD</option><option value="stock">Más unidades según eventos</option><option value="restock">Más por reponer</option><option value="differences">Más por conciliar</option></select></label>
+      <label class="filter-label location-summary-sort-label">ORDENAR<select id="location-summary-sort"><option value="location">Ubicación A–Z</option><option value="items">Más artículos</option><option value="crud">Más stock CRUD</option><option value="stock">Más unidades según eventos</option><option value="minimum">Más stock mínimo</option><option value="restock">Más por reponer</option><option value="differences">Más por conciliar</option></select></label>
       <div class="location-summary-table-wrap">
         <table class="import-preview-table location-summary-table">
-          <thead><tr><th id="location-summary-sort-location">UBICACIÓN</th><th id="location-summary-sort-items">ARTÍCULOS</th><th id="location-summary-sort-crud">CRUD</th><th id="location-summary-sort-stock">EVENTOS</th><th>DIFERENCIA NETA</th><th>CON DIFERENCIAS</th><th id="location-summary-sort-differences">POR CONCILIAR</th><th>BAJO MÍNIMO</th><th id="location-summary-sort-restock">POR REPONER</th></tr></thead>
+          <thead><tr><th id="location-summary-sort-location">UBICACIÓN</th><th id="location-summary-sort-items">ARTÍCULOS</th><th id="location-summary-sort-crud">CRUD</th><th id="location-summary-sort-stock">EVENTOS</th><th id="location-summary-sort-minimum">MÍNIMO</th><th>DIFERENCIA NETA</th><th>CON DIFERENCIAS</th><th id="location-summary-sort-differences">POR CONCILIAR</th><th>BAJO MÍNIMO</th><th id="location-summary-sort-restock">POR REPONER</th></tr></thead>
           <tbody id="location-summary-rows"></tbody>
           <tfoot id="location-summary-total"></tfoot>
         </table>

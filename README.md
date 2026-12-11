@@ -48,7 +48,9 @@ La tarjeta **Diferencias** muestra el total de unidades por conciliar, sumando l
 
 Cuando hay artículos bajo el mínimo, **Lista de reposición CSV** muestra cuántos artículos y unidades incluirá y descarga todos los artículos activos bajo su mínimo, independientemente de los filtros del catálogo. Los ordena por déficit descendente e incluye `item_id` estable, ubicación y unidades por reponer. La casilla **Ver archivados** indica cuántos artículos hay y aparece después de archivar el primero.
 
-**Ver resumen por ubicación** abre una tabla de existencias activas por estantería, con totales CRUD y eventos, diferencia neta, artículos por conciliar y unidades por reponer. Ordena la tabla alfabéticamente, por cantidad de artículos, stock CRUD o de eventos, reposición pendiente o diferencias; la selección se guarda en este navegador y se aplica a la descarga CSV. Pulsa una ubicación para filtrar el catálogo; pulsa los recuentos de diferencias o stock bajo para abrir esa estantería con el filtro correspondiente. **Resumen de ubicaciones CSV** incluye una fila final de total activo, compara ubicaciones sin distinguir mayúsculas ni tildes y deja los artículos sin ubicación al final.
+**Ver resumen por ubicación** abre una tabla de existencias activas por estantería, con totales CRUD, eventos y stock mínimo, diferencia neta, artículos por conciliar y unidades por reponer. Ordena la tabla alfabéticamente, por cantidad de artículos, stock CRUD, de eventos o mínimo, reposición pendiente o diferencias; la selección se guarda en este navegador y se aplica a la descarga CSV. Pulsa una ubicación para filtrar el catálogo; pulsa los recuentos de diferencias o stock bajo para abrir esa estantería con el filtro correspondiente. **Resumen de ubicaciones CSV** incluye una fila final de total activo, compara ubicaciones sin distinguir mayúsculas ni tildes y deja los artículos sin ubicación al final.
+
+**Hoja de recuento CSV** descarga hasta 10.000 artículos activos por ubicación y código y respeta la búsqueda y el filtro de ubicación seleccionados. Incluye stock de eventos, versión y mínimo de referencia, además de columnas para el recuento físico y observaciones. Para catálogos más grandes, descarga hojas por estantería o búsqueda. **Importar recuento CSV** muestra una vista previa del ajuste y si el recuento alcanza el mínimo configurado, y registra en una sola transacción los ajustes necesarios; las filas sin recuento se omiten, los cambios ya registrados no se duplican y se rechaza el lote si cambió el stock, el código o la ubicación desde que se descargó la hoja. Las importaciones CSV rechazan bytes que no formen UTF-8 válido, evitando procesar silenciosamente texto alterado.
 
 **Actualizar datos** vuelve a consultar inventario, proyección e historial conservando los filtros actuales; muestra la hora local de la última actualización o un error si no se pudo completar. Úsalo para ver cambios guardados desde otra sesión.
 
@@ -80,7 +82,7 @@ Las cantidades de stock usan enteros seguros de JavaScript: de `0` a `9007199254
 
 ## API
 
-La interfaz usa la misma API JSON que se puede consultar directamente:
+La interfaz usa la misma API JSON que se puede consultar directamente. Si otra petición mantiene SQLite ocupado, el servidor responde `503` con una indicación para reintentar cuando termine la operación.
 
 | Método | Ruta | Uso |
 | --- | --- | --- |
@@ -91,7 +93,10 @@ La interfaz usa la misma API JSON que se puede consultar directamente:
 | `GET` | `/api/items/export.csv` | Exportar la comparación con `item_id` estable; admite `q`, `location` (ubicación exacta, sin distinguir mayúsculas ni tildes), `location_missing=true`, `differences_only=true`, `low_stock=true`, `no_movements=true`, `archived_only=true` y `sort` (`name`, `sku`, `location`, `low-stock`, `stock-asc`, `stock-desc`, `difference`, `activity` o `archived`) |
 | `GET` | `/api/items/restock.csv` | Exportar `item_id` y datos de reposición de artículos activos bajo su mínimo, ordenados por mayor déficit |
 | `GET` | `/api/items/differences.csv` | Exportar solo artículos activos con distinta cifra CRUD y eventos, ordenados por mayor diferencia absoluta |
-| `GET` | `/api/locations/export.csv` | Resumen CSV de artículos activos, agrupados por ubicación normalizada; admite `sort` (`location`, `items`, `crud`, `stock`, `restock` o `differences`) |
+| `GET` | `/api/items/count-sheet.csv` | Hoja de hasta 10.000 recuentos activos, ordenada por ubicación y código; admite `q`, `location` y `location_missing=true` |
+| `POST` | `/api/items/count-sheet/preview` | Validar una hoja de recuento de hasta 10 MB y previsualizar los ajustes sin escribir eventos; informa también las unidades totales de ajuste |
+| `POST` | `/api/items/count-sheet/import` | Registrar los ajustes físicos de una hoja validada en una sola transacción, con control de versión e idempotencia; devuelve el número de unidades ajustadas |
+| `GET` | `/api/locations/export.csv` | Resumen CSV de artículos activos, agrupados por ubicación normalizada; admite `sort` (`location`, `items`, `crud`, `stock`, `minimum`, `restock` o `differences`) |
 | `GET` | `/api/items/template.csv` | Descargar plantilla CSV para importar artículos |
 | `POST` | `/api/items/import.csv/preview` | Validar hasta 500 artículos sin escribirlos; devuelve un resumen con totales exactos, columnas desconocidas y una muestra de hasta cinco filas |
 | `POST` | `/api/items/import.csv` | Importar hasta 500 artículos desde CSV UTF-8 (con o sin BOM, separado por coma o punto y coma; normaliza encabezados y devuelve `ignored_columns` para columnas desconocidas; máx. 1 MB), de forma atómica |

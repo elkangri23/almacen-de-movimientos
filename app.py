@@ -48,6 +48,24 @@ def spreadsheet_safe_text(value: object) -> str:
     return text
 
 
+def matches_csv_snapshot(current: object, supplied: str) -> bool:
+    current_text = str(current or "").strip()
+    supplied_text = supplied.strip()
+    return normalize_search_text(current_text) == normalize_search_text(supplied_text) or (
+        normalize_search_text(spreadsheet_safe_text(current_text)) == normalize_search_text(supplied_text)
+    )
+
+
+def is_database_busy(error: sqlite3.OperationalError) -> bool:
+    error_code = getattr(error, "sqlite_errorcode", None)
+    base_code = error_code & 0xFF if isinstance(error_code, int) else None
+    return base_code in {5, 6} or any(marker in str(error).casefold() for marker in ("locked", "busy"))
+
+
+def send_database_busy(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_json(503, {"error": "El almacén está ocupado por otra operación. Espera un momento e inténtalo de nuevo."})
+
+
 def like_contains(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
@@ -313,7 +331,8 @@ def prepare_items_csv(content: str) -> tuple[list[dict], list[str]]:
         ]
         prepared = []
         batch_skus = set()
-        for line_number, row in enumerate(reader, start=2):
+        for row in reader:
+            line_number = reader.line_num
             if None in row:
                 raise DomainError(f"Fila {line_number}: hay más valores que columnas")
             values = {key: (value or "").strip() for key, value in row.items()}
@@ -417,6 +436,219 @@ def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
         "items_created": len(prepared),
         "events_created": events_created,
         "ignored_columns": ignored_headers,
+    }
+
+
+def prepare_count_sheet(content: str) -> tuple[list[dict], int]:
+    try:
+        content = content.lstrip("\ufeff")
+        try:
+            delimiter = csv.Sniffer().sniff(content[:4096], delimiters=",;").delimiter
+        except csv.Error:
+            delimiter = ","
+        reader = csv.DictReader(io.StringIO(content), delimiter=delimiter, strict=True)
+        if not reader.fieldnames:
+            raise DomainError("La hoja de recuento debe incluir encabezados")
+        headers = [
+            "_".join(normalize_search_text(header.strip()).replace("-", " ").split()) if header else ""
+            for header in reader.fieldnames
+        ]
+        if len(set(headers)) != len(headers):
+            raise DomainError("La hoja de recuento contiene encabezados duplicados")
+        reader.fieldnames = headers
+        required = {"event_id", "item_id", "codigo", "ubicacion", "version_eventos", "stock_eventos_actual", "recuento_fisico"}
+        if not required.issubset(headers):
+            raise DomainError("La hoja debe incluir event_id, item_id, codigo, ubicacion, version_eventos, stock_eventos_actual y recuento_fisico")
+        prepared = []
+        seen_items = set()
+        seen_events = set()
+        skipped = 0
+        for row in reader:
+            line_number = reader.line_num
+            if None in row:
+                raise DomainError(f"Fila {line_number}: hay más valores que columnas")
+            values = {key: (value or "").strip() for key, value in row.items()}
+            if not any(values.values()):
+                continue
+            target_raw = values.get("recuento_fisico", "")
+            if not target_raw:
+                skipped += 1
+                continue
+            event_id = normalize_event_id(values.get("event_id"))
+            item_id = parse_positive_id(values.get("item_id"))
+            try:
+                expected_version = int(values.get("version_eventos", ""))
+                expected_stock = int(values.get("stock_eventos_actual", ""))
+                target_stock = int(target_raw)
+            except ValueError:
+                raise DomainError(f"Fila {line_number}: versión, stock actual y recuento deben ser enteros")
+            if not 0 <= expected_version <= MAX_SAFE_INTEGER:
+                raise DomainError(f"Fila {line_number}: version_eventos no es válida")
+            if not 0 <= expected_stock <= MAX_SAFE_INTEGER:
+                raise DomainError(f"Fila {line_number}: stock_eventos_actual no es válido")
+            if not 0 <= target_stock <= MAX_SAFE_INTEGER:
+                raise DomainError(f"Fila {line_number}: recuento_fisico debe estar entre 0 y {MAX_SAFE_INTEGER}")
+            reason = values.get("observaciones", "") or "Recuento físico importado desde hoja CSV"
+            if len(reason) > 240:
+                raise DomainError(f"Fila {line_number}: observaciones admite hasta 240 caracteres")
+            if item_id in seen_items:
+                raise DomainError(f"Fila {line_number}: el artículo {item_id} aparece más de una vez", 409)
+            if event_id in seen_events:
+                raise DomainError(f"Fila {line_number}: event_id está repetido", 409)
+            seen_items.add(item_id)
+            seen_events.add(event_id)
+            prepared.append({
+                "line_number": line_number,
+                "event_id": event_id,
+                "item_id": item_id,
+                "sku": values.get("codigo", ""),
+                "location": values.get("ubicacion", ""),
+                "expected_version": expected_version,
+                "expected_stock": expected_stock,
+                "target_stock": target_stock,
+                "reason": reason,
+            })
+            if len(prepared) > 10_000:
+                raise DomainError("La hoja admite un máximo de 10.000 recuentos")
+    except csv.Error as error:
+        raise DomainError(f"CSV no válido: {error}")
+    if not prepared:
+        raise DomainError("No hay recuentos físicos rellenados en la hoja")
+    return prepared, skipped
+
+
+def existing_count_event(db: sqlite3.Connection, row: dict, delta: int):
+    existing = db.execute("SELECT * FROM stock_events WHERE event_id=?", (row["event_id"],)).fetchone()
+    if existing is None:
+        return None
+    same_request = (
+        existing["item_id"] == row["item_id"]
+        and existing["event_type"] == "ADJUSTMENT"
+        and existing["quantity"] == delta
+        and existing["target_stock"] == row["target_stock"]
+        and existing["reason"] == row["reason"]
+    )
+    if not same_request:
+        raise DomainError("La clave de idempotencia ya se usó con otros datos", 409)
+    return existing
+
+
+def validate_count_snapshot(db: sqlite3.Connection, row: dict):
+    item = item_or_404(db, row["item_id"])
+    if item["archived_at"] is not None:
+        raise DomainError(f"Fila {row['line_number']}: el artículo está archivado", 409)
+    if not matches_csv_snapshot(item["sku"], row["sku"]):
+        raise DomainError(f"Fila {row['line_number']}: el código del artículo cambió desde que se descargó la hoja. Descarga una nueva hoja.", 409)
+    if not matches_csv_snapshot(item["location"], row["location"]):
+        raise DomainError(f"Fila {row['line_number']}: la ubicación del artículo cambió desde que se descargó la hoja. Descarga una nueva hoja.", 409)
+    projection = db.execute(
+        "SELECT quantity, version FROM stock_projection WHERE item_id=?", (row["item_id"],)
+    ).fetchone()
+    current_stock = projection["quantity"] if projection else 0
+    current_version = projection["version"] if projection else 0
+    if current_version != row["expected_version"] or current_stock != row["expected_stock"]:
+        raise DomainError(
+            f"Fila {row['line_number']}: el stock de {item['sku']} cambió desde que se descargó la hoja. Descarga una nueva hoja y repite el recuento.",
+            409,
+        )
+    return item, current_stock, current_version
+
+
+def preview_count_sheet(db: sqlite3.Connection, content: str) -> dict:
+    prepared, skipped = prepare_count_sheet(content)
+    adjustments = 0
+    already_applied = 0
+    no_change = 0
+    total_adjustment = 0
+    sample = []
+    for row in prepared:
+        item = item_or_404(db, row["item_id"])
+        delta = row["target_stock"] - row["expected_stock"]
+        existing = existing_count_event(db, row, delta)
+        if existing:
+            already_applied += 1
+            continue
+        _, current_stock, _ = validate_count_snapshot(db, row)
+        delta = row["target_stock"] - current_stock
+        if delta:
+            adjustments += 1
+            total_adjustment += abs(delta)
+        else:
+            no_change += 1
+        if len(sample) < 10:
+            sample.append({
+                "item_id": row["item_id"],
+                "sku": item["sku"],
+                "name": item["name"],
+                "location": item["location"],
+                "current_stock": current_stock,
+                "target_stock": row["target_stock"],
+                "minimum_stock": item["minimum_stock"],
+                "low_stock_after": item["minimum_stock"] > 0 and row["target_stock"] < item["minimum_stock"],
+                "units_to_restock": max(0, item["minimum_stock"] - row["target_stock"]),
+                "difference": delta,
+                "reason": row["reason"],
+            })
+    return {
+        "counts_submitted": len(prepared),
+        "adjustments_to_create": adjustments,
+        "no_change": no_change,
+        "already_applied": already_applied,
+        "skipped_blank_counts": skipped,
+        "absolute_adjustment_units": str(total_adjustment),
+        "sample": sample,
+    }
+
+
+def import_count_sheet(db: sqlite3.Connection, content: str) -> dict:
+    prepared, skipped = prepare_count_sheet(content)
+    created = 0
+    no_change = 0
+    already_applied = 0
+    absolute_adjustment_units = 0
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        stamp = now()
+        for row in prepared:
+            delta_from_sheet = row["target_stock"] - row["expected_stock"]
+            existing = existing_count_event(db, row, delta_from_sheet)
+            if existing:
+                already_applied += 1
+                continue
+            item, current_stock, current_version = validate_count_snapshot(db, row)
+            delta = row["target_stock"] - current_stock
+            if not delta:
+                no_change += 1
+                continue
+            if abs(delta) > MAX_SAFE_INTEGER:
+                raise DomainError(f"Fila {row['line_number']}: la diferencia supera el máximo permitido")
+            absolute_adjustment_units += abs(delta)
+            next_version = current_version + 1
+            db.execute(
+                """INSERT INTO stock_events(event_id, item_id, version, schema_version, event_type, quantity,
+                   target_stock, reason, occurred_at, item_sku, item_name, item_location)
+                   VALUES (?, ?, ?, 1, 'ADJUSTMENT', ?, ?, ?, ?, ?, ?, ?)""",
+                (row["event_id"], row["item_id"], next_version, delta, row["target_stock"], row["reason"],
+                 stamp, item["sku"], item["name"], item["location"]),
+            )
+            db.execute(
+                """INSERT INTO stock_projection(item_id, quantity, version, updated_at) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(item_id) DO UPDATE SET quantity=excluded.quantity,
+                       version=excluded.version, updated_at=excluded.updated_at""",
+                (row["item_id"], row["target_stock"], next_version, stamp),
+            )
+            created += 1
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {
+        "counts_submitted": len(prepared),
+        "adjustments_created": created,
+        "absolute_adjustment_units": str(absolute_adjustment_units),
+        "no_change": no_change,
+        "already_applied": already_applied,
+        "skipped_blank_counts": skipped,
     }
 
 
@@ -756,13 +988,13 @@ class Handler(BaseHTTPRequestHandler):
             raise DomainError("El cuerpo JSON debe ser un objeto")
         return value
 
-    def body_csv(self) -> str:
+    def body_csv(self, max_bytes: int = 1_000_000) -> str:
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length < 1:
                 raise DomainError("El archivo CSV está vacío")
-            if length > 1_000_000:
-                raise DomainError("El CSV no puede superar 1 MB", 413)
+            if length > max_bytes:
+                raise DomainError(f"El CSV no puede superar {max_bytes // 1_000_000} MB", 413)
             return self.rfile.read(length).decode("utf-8-sig")
         except (ValueError, UnicodeDecodeError):
             raise DomainError("El archivo debe ser CSV codificado en UTF-8")
@@ -772,6 +1004,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/backup.sqlite":
             try:
                 payload, filename = create_database_backup()
+            except sqlite3.OperationalError as error:
+                if is_database_busy(error):
+                    send_database_busy(self)
+                    return
+                self.send_json(500, {"error": "No se pudo generar una copia de seguridad íntegra"})
+                return
             except (sqlite3.Error, OSError):
                 self.send_json(500, {"error": "No se pudo generar una copia de seguridad íntegra"})
                 return
@@ -938,11 +1176,12 @@ class Handler(BaseHTTPRequestHandler):
                         "items": "items",
                         "crud": "crud_stock",
                         "stock": "event_stock",
+                        "minimum": "minimum_stock",
                         "restock": "restock_units",
                         "differences": "difference_units",
                     }.get(sort_order, "invalid")
                     if sort_metric == "invalid":
-                        raise DomainError("sort debe ser location, items, crud, stock, restock o differences")
+                        raise DomainError("sort debe ser location, items, crud, stock, minimum, restock o differences")
                     location_totals = {}
                     for item in list_items(db):
                         label = (item["location"] or "").strip()
@@ -953,6 +1192,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "items": 0,
                                 "crud_stock": 0,
                                 "event_stock": 0,
+                                "minimum_stock": 0,
                                 "different_items": 0,
                                 "difference_units": 0,
                                 "low_stock_items": 0,
@@ -962,6 +1202,7 @@ class Handler(BaseHTTPRequestHandler):
                         totals["items"] += 1
                         totals["crud_stock"] += item["crud_stock"]
                         totals["event_stock"] += item["event_stock"]
+                        totals["minimum_stock"] += item["minimum_stock"]
                         difference = item["crud_stock"] - item["event_stock"]
                         if difference:
                             totals["different_items"] += 1
@@ -972,7 +1213,7 @@ class Handler(BaseHTTPRequestHandler):
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
-                        "ubicacion", "articulos", "stock_crud_total", "stock_eventos_total",
+                        "ubicacion", "articulos", "stock_crud_total", "stock_eventos_total", "stock_minimo_total",
                         "diferencia_neta_crud_menos_eventos", "articulos_con_diferencia",
                         "unidades_por_conciliar", "articulos_stock_bajo", "unidades_por_reponer",
                     ])
@@ -985,15 +1226,17 @@ class Handler(BaseHTTPRequestHandler):
                     for key, totals in sorted(location_totals.items(), key=location_sort_key):
                         writer.writerow([
                             spreadsheet_safe_text(totals["label"]), totals["items"], totals["crud_stock"],
-                            totals["event_stock"], totals["crud_stock"] - totals["event_stock"],
+                            totals["event_stock"], totals["minimum_stock"],
+                            totals["crud_stock"] - totals["event_stock"],
                             totals["different_items"], totals["difference_units"],
                             totals["low_stock_items"], totals["restock_units"],
                         ])
                     all_items = sum(totals["items"] for totals in location_totals.values())
                     all_crud_stock = sum(totals["crud_stock"] for totals in location_totals.values())
                     all_event_stock = sum(totals["event_stock"] for totals in location_totals.values())
+                    all_minimum_stock = sum(totals["minimum_stock"] for totals in location_totals.values())
                     writer.writerow([
-                        "TOTAL ACTIVO", all_items, all_crud_stock, all_event_stock,
+                        "TOTAL ACTIVO", all_items, all_crud_stock, all_event_stock, all_minimum_stock,
                         all_crud_stock - all_event_stock,
                         sum(totals["different_items"] for totals in location_totals.values()),
                         sum(totals["difference_units"] for totals in location_totals.values()),
@@ -1001,6 +1244,55 @@ class Handler(BaseHTTPRequestHandler):
                         sum(totals["restock_units"] for totals in location_totals.values()),
                     ])
                     self.send_csv(output.getvalue(), csv_snapshot_filename("resumen-ubicaciones"))
+                elif path == "/api/items/count-sheet.csv":
+                    params = parse_qs(urlparse(self.path).query)
+                    search_term = params.get("q", [""])[0].strip()
+                    location_filter = params.get("location", [""])[0].strip()
+                    location_missing = params.get("location_missing", ["false"])[0]
+                    if len(search_term) > 120:
+                        raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
+                    if len(location_filter) > 80:
+                        raise DomainError("La ubicación debe tener 80 caracteres como máximo")
+                    if location_missing not in {"true", "false"}:
+                        raise DomainError("location_missing debe ser true o false")
+                    count_items = list_items(db)
+                    if search_term:
+                        normalized_search = normalize_search_text(search_term)
+                        count_items = [
+                            item for item in count_items
+                            if normalized_search in normalize_search_text(
+                                f"{item['name']} {item['sku']} {item['location'] or ''}"
+                            )
+                        ]
+                    if location_filter:
+                        normalized_location = normalize_search_text(location_filter)
+                        count_items = [
+                            item for item in count_items
+                            if normalize_search_text((item["location"] or "").strip()) == normalized_location
+                        ]
+                    if location_missing == "true":
+                        count_items = [item for item in count_items if not (item["location"] or "").strip()]
+                    if len(count_items) > 10_000:
+                        raise DomainError("La hoja admite hasta 10.000 artículos. Filtra por búsqueda o ubicación y descarga varias hojas.")
+                    count_items.sort(key=lambda item: (
+                        not normalize_search_text((item["location"] or "").strip()),
+                        normalize_search_text((item["location"] or "").strip()),
+                        item["sku"].casefold(),
+                        item["id"],
+                    ))
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow([
+                        "event_id", "item_id", "codigo", "articulo", "ubicacion", "version_eventos",
+                        "stock_eventos_actual", "stock_minimo", "recuento_fisico", "observaciones",
+                    ])
+                    for item in count_items:
+                        writer.writerow([
+                            str(uuid.uuid4()), item["id"], spreadsheet_safe_text(item["sku"]),
+                            spreadsheet_safe_text(item["name"]), spreadsheet_safe_text(item["location"]),
+                            item["version"], item["event_stock"], item["minimum_stock"], "", "",
+                        ])
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("hoja-recuento-fisico"))
                 elif path == "/api/items/template.csv":
                     output = io.StringIO(newline="")
                     csv.writer(output).writerow([
@@ -1186,21 +1478,35 @@ class Handler(BaseHTTPRequestHandler):
         except (DomainError, ValueError) as error:
             self.send_json(error.status if isinstance(error, DomainError) else 400,
                            {"error": str(error)})
+        except sqlite3.OperationalError as error:
+            if not is_database_busy(error):
+                raise
+            send_database_busy(self)
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
-        if path in {"/api/items/import.csv", "/api/items/import.csv/preview"}:
+        item_import_paths = {"/api/items/import.csv", "/api/items/import.csv/preview"}
+        count_sheet_paths = {"/api/items/count-sheet/import", "/api/items/count-sheet/preview"}
+        if path in item_import_paths | count_sheet_paths:
             try:
-                content = self.body_csv()
+                is_count_sheet = path in count_sheet_paths
+                content = self.body_csv(10_000_000 if is_count_sheet else 1_000_000)
                 with connect() as db:
                     if path.endswith("/preview"):
-                        self.send_json(200, preview_items_csv(db, content))
+                        preview = preview_count_sheet(db, content) if is_count_sheet else preview_items_csv(db, content)
+                        self.send_json(200, preview)
                     else:
-                        self.send_json(201, import_items_csv(db, content))
+                        result = import_count_sheet(db, content) if is_count_sheet else import_items_csv(db, content)
+                        self.send_json(200 if is_count_sheet else 201, result)
             except DomainError as error:
                 self.send_json(error.status, {"error": str(error)})
             except sqlite3.IntegrityError:
-                self.send_json(409, {"error": "El CSV entra en conflicto con los artículos existentes"})
+                message = "La hoja de recuento entra en conflicto con movimientos existentes" if is_count_sheet else "El CSV entra en conflicto con los artículos existentes"
+                self.send_json(409, {"error": message})
+            except sqlite3.OperationalError as error:
+                if not is_database_busy(error):
+                    raise
+                send_database_busy(self)
             return
         try:
             data = self.body_json()
@@ -1278,6 +1584,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error) or "Solicitud no válida"})
         except sqlite3.IntegrityError:
             self.send_json(409, {"error": "La operación entra en conflicto con los datos existentes"})
+        except sqlite3.OperationalError as error:
+            if not is_database_busy(error):
+                raise
+            send_database_busy(self)
 
     def do_PATCH(self) -> None:
         path = urlparse(self.path).path
@@ -1335,6 +1645,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(error.status, {"error": str(error)})
         except sqlite3.IntegrityError:
             self.send_json(409, {"error": "Ya existe un artículo con ese código"})
+        except sqlite3.OperationalError as error:
+            if not is_database_busy(error):
+                raise
+            send_database_busy(self)
 
 
 def parse_positive_id(value: object) -> int:
