@@ -7,6 +7,8 @@ let historyCursor = null;
 let historySearchTimer;
 let historyRequestId = 0;
 let resolveImportPreview;
+let pendingInventoryUpdates = 0;
+let manualRefreshActive = false;
 const inventoryViewKey = "almacen.inventoryView";
 const historyViewKey = "almacen.historyView";
 let historyViewRestored = false;
@@ -47,6 +49,18 @@ function clearInventoryFilters() {
   prepareActiveCatalogView();
   renderItems();
   $("#inventory-search").focus({ preventScroll: true });
+}
+
+function updateRefreshButtonState() {
+  const isBusy = manualRefreshActive || pendingInventoryUpdates > 0;
+  const button = $("#refresh-data-button");
+  button.disabled = isBusy;
+  button.setAttribute("aria-busy", String(isBusy));
+}
+
+function trackInventoryUpdate(starting) {
+  pendingInventoryUpdates = Math.max(0, pendingInventoryUpdates + (starting ? 1 : -1));
+  updateRefreshButtonState();
 }
 
 function datesForHistoryRange(days) {
@@ -240,6 +254,8 @@ function renderItems() {
   const archivedItems = items.filter((item) => item.archived_at);
   const showArchived = $("#show-archived-items").checked;
   const catalogItems = showArchived ? archivedItems : activeItems;
+  $("#archived-item-count").textContent = `(${archivedItems.length})`;
+  $("#archived-items-filter-label").hidden = archivedItems.length === 0;
   const hasInventoryFilters = $("#inventory-search").value.trim() || $("#inventory-differences-only").checked || $("#inventory-low-stock-only").checked;
   $("#item-count").textContent = activeItems.length;
   $("#all-items-card").setAttribute("aria-pressed", String(!showArchived && !hasInventoryFilters));
@@ -256,14 +272,46 @@ function renderItems() {
   crudStockTotal.textContent = `CRUD ${totalCrudStock.toLocaleString("es-ES", { notation: "compact", maximumFractionDigits: 1 })} uds.`;
   crudStockTotal.title = `${totalCrudStockExact} unidades según CRUD`;
   $("#demo-seed").hidden = items.length > 0;
-  const differenceCount = activeItems.filter((item) => item.crud_stock !== item.event_stock).length;
-  const lowStockCount = activeItems.filter((item) => item.minimum_stock > 0 && item.event_stock < item.minimum_stock).length;
+  const differenceItems = activeItems.filter((item) => item.crud_stock !== item.event_stock);
+  const differenceCount = differenceItems.length;
+  const differenceUnits = differenceItems.reduce((total, item) => {
+    const gap = BigInt(item.crud_stock) - BigInt(item.event_stock);
+    return total + (gap < 0n ? -gap : gap);
+  }, 0n);
+  const lowStockItems = activeItems.filter((item) => item.minimum_stock > 0 && item.event_stock < item.minimum_stock);
+  const lowStockCount = lowStockItems.length;
+  const restockUnits = lowStockItems.reduce(
+    (total, item) => total + BigInt(item.minimum_stock - item.event_stock),
+    0n,
+  );
   $("#difference-count").textContent = differenceCount;
-  $("#difference-note").textContent = `de ${activeItems.length} artículo${activeItems.length === 1 ? "" : "s"}`;
+  const differenceUnitsExact = differenceUnits.toLocaleString("es-ES");
+  const differenceUnitsCompact = differenceUnits.toLocaleString("es-ES", { notation: "compact", maximumFractionDigits: 1 });
+  const differenceExport = $("#difference-export-csv");
+  differenceExport.hidden = differenceCount === 0;
+  differenceExport.textContent = `Lista de conciliación CSV · ${differenceCount}`;
+  differenceExport.title = `${differenceCount} artículos activos; ${differenceUnitsExact} unidades por conciliar en total`;
+  $("#difference-note").textContent = `${differenceUnitsCompact} uds. por conciliar`;
+  $("#difference-note").title = `Suma de las diferencias absolutas entre CRUD y eventos: ${differenceUnitsExact} unidades`;
+  $("#difference-card").setAttribute(
+    "aria-label",
+    `Filtrar ${differenceCount} artículos con diferencias; suma de diferencias absolutas: ${differenceUnitsExact} unidades`,
+  );
   $("#difference-card").classList.toggle("difference-alert", differenceCount > 0);
   $("#difference-card").setAttribute("aria-pressed", String($("#inventory-differences-only").checked));
   $("#low-stock-count").textContent = lowStockCount;
-  $("#low-stock-note").textContent = `de ${activeItems.length} artículo${activeItems.length === 1 ? "" : "s"}`;
+  const restockUnitsExact = restockUnits.toLocaleString("es-ES");
+  const restockExport = $("#restock-export-csv");
+  restockExport.hidden = lowStockCount === 0;
+  restockExport.textContent = `Lista de reposición CSV · ${lowStockCount}`;
+  restockExport.title = `${lowStockCount} artículos activos; ${restockUnitsExact} unidades por reponer en total`;
+  const restockUnitsCompact = restockUnits.toLocaleString("es-ES", { notation: "compact", maximumFractionDigits: 1 });
+  $("#low-stock-note").textContent = `${restockUnitsCompact} uds. por reponer`;
+  $("#low-stock-note").title = `Unidades necesarias para alcanzar el mínimo de cada artículo con stock bajo: ${restockUnitsExact}`;
+  $("#low-stock-card").setAttribute(
+    "aria-label",
+    `Filtrar ${lowStockCount} artículos por debajo del stock mínimo; faltan ${restockUnitsExact} unidades para alcanzar sus mínimos`,
+  );
   $("#low-stock-card").classList.toggle("low-stock-alert", lowStockCount > 0);
   $("#low-stock-card").setAttribute("aria-pressed", String($("#inventory-low-stock-only").checked));
   const selects = [...document.querySelectorAll(".item-select"), $("#movement-item")];
@@ -499,7 +547,33 @@ async function loadHistory({ append = false } = {}) {
   $("#history-more").hidden = !hasMore;
 }
 
+function setDataRefreshStatus(error = null) {
+  const status = $("#data-refresh-status");
+  status.classList.toggle("refresh-error", Boolean(error));
+  if (error) {
+    status.textContent = "Error al actualizar";
+    status.title = error.message || String(error);
+    return;
+  }
+  const updatedAt = new Date();
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "hora local";
+  status.textContent = `Actualizado ${updatedAt.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })}`;
+  status.title = `Última actualización: ${updatedAt.toLocaleString("es-ES")} (${timeZone})`;
+}
+
 async function refresh() {
+  $("#data-refresh-status").textContent = "Actualizando…";
+  $("#data-refresh-status").classList.remove("refresh-error");
+  try {
+    await refreshData();
+    setDataRefreshStatus();
+  } catch (error) {
+    setDataRefreshStatus(error);
+    throw error;
+  }
+}
+
+async function refreshData() {
   const [{ items: result }, projection] = await Promise.all([
     api("/api/items?include_archived=true"),
     api("/api/projection/status"),
@@ -669,9 +743,10 @@ function openImportPreview(preview, fileName) {
   ignored.textContent = previewIgnored.length
     ? `Se ignorarán estas columnas: ${previewIgnored.join(", ")}.`
     : "";
-  $("#import-preview-hint").textContent = rows.length < preview.items_previewed
+  const sampleHint = rows.length < preview.items_previewed
     ? `Muestra de ${rows.length} de ${preview.items_previewed} filas. Todas las filas se validarán al importar.`
     : `Muestra de las ${rows.length} filas. Todas se validarán al importar.`;
+  $("#import-preview-hint").textContent = `${sampleHint} Cada stock_eventos positivo se registrará como una entrada de apertura en el historial; los ceros no generan eventos.`;
   $("#import-preview-rows").innerHTML = rows.map((row) =>
     `<tr><td>${escapeHtml(row.sku)}</td><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.location || "")}</td><td>${row.stock_crud}</td><td>${row.stock_eventos}</td><td>${row.stock_minimo}</td></tr>`
   ).join("");
@@ -753,6 +828,7 @@ inventoryBody.addEventListener("change", async (event) => {
     }
     if (location === (item.location || "")) return;
     locationInput.disabled = true;
+    trackInventoryUpdate(true);
     try {
       await api(`/api/items/${item.id}/location`, { method: "PATCH", body: JSON.stringify({ location }) });
       await refresh();
@@ -760,6 +836,8 @@ inventoryBody.addEventListener("change", async (event) => {
     } catch (error) {
       showToast(error.message, true);
       await refresh().catch(() => {});
+    } finally {
+      trackInventoryUpdate(false);
     }
     return;
   }
@@ -774,6 +852,7 @@ inventoryBody.addEventListener("change", async (event) => {
     }
     if (minimumStock === item.minimum_stock) return;
     minimumInput.disabled = true;
+    trackInventoryUpdate(true);
     try {
       await api(`/api/items/${item.id}/minimum-stock`, { method: "PATCH", body: JSON.stringify({ minimum_stock: minimumStock }) });
       await refresh();
@@ -781,6 +860,8 @@ inventoryBody.addEventListener("change", async (event) => {
     } catch (error) {
       showToast(error.message, true);
       await refresh().catch(() => {});
+    } finally {
+      trackInventoryUpdate(false);
     }
     return;
   }
@@ -795,6 +876,7 @@ inventoryBody.addEventListener("change", async (event) => {
   }
   if (stock === item.crud_stock) return;
   input.disabled = true;
+  trackInventoryUpdate(true);
   try {
     await api(`/api/crud/items/${item.id}/stock`, { method: "PATCH", body: JSON.stringify({ stock }) });
     try {
@@ -806,6 +888,8 @@ inventoryBody.addEventListener("change", async (event) => {
   } catch (error) {
     showToast(error.message, true);
     await refresh().catch(() => {});
+  } finally {
+    trackInventoryUpdate(false);
   }
 });
 
@@ -1037,6 +1121,20 @@ $("#rebuild-button").addEventListener("click", async () => {
   finally { button.disabled = false; }
 });
 $("#projection-repair").addEventListener("click", () => $("#rebuild-button").click());
+
+$("#refresh-data-button").addEventListener("click", async (event) => {
+  manualRefreshActive = true;
+  updateRefreshButtonState();
+  try {
+    await refresh();
+    showToast("Inventario, proyección e historial actualizados");
+  } catch (error) {
+    showToast(error.message, true);
+  } finally {
+    manualRefreshActive = false;
+    updateRefreshButtonState();
+  }
+});
 
 $("#new-item-button").addEventListener("click", () => {
   const form = $("#item-form");

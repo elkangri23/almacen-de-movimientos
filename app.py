@@ -811,7 +811,7 @@ class Handler(BaseHTTPRequestHandler):
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
-                        "item_id", "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos", "stock_minimo", "stock_bajo", "archivado",
+                        "item_id", "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos", "stock_minimo", "stock_bajo", "unidades_por_reponer", "archivado",
                         "diferencia_crud_menos_eventos", "version_eventos",
                     ])
                     query = """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.archived_at,
@@ -841,10 +841,58 @@ class Handler(BaseHTTPRequestHandler):
                             spreadsheet_safe_text(row["location"]),
                             row["crud_stock"], row["event_stock"],
                             row["minimum_stock"], row["minimum_stock"] > 0 and row["event_stock"] < row["minimum_stock"],
+                            max(0, row["minimum_stock"] - row["event_stock"])
+                            if row["minimum_stock"] > 0 and row["archived_at"] is None else 0,
                             row["archived_at"] is not None,
                             row["crud_stock"] - row["event_stock"], row["version"],
                         ])
                     self.send_csv(output.getvalue(), "comparacion-almacen.csv")
+                elif path == "/api/items/restock.csv":
+                    restock_items = [
+                        item for item in list_items(db)
+                        if item["minimum_stock"] > 0 and item["event_stock"] < item["minimum_stock"]
+                    ]
+                    restock_items.sort(key=lambda item: (
+                        -(item["minimum_stock"] - item["event_stock"]),
+                        normalize_search_text(item["name"]),
+                        item["id"],
+                    ))
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow([
+                        "codigo", "articulo", "ubicacion", "stock_eventos", "stock_minimo", "unidades_por_reponer",
+                    ])
+                    for item in restock_items:
+                        writer.writerow([
+                            spreadsheet_safe_text(item["sku"]), spreadsheet_safe_text(item["name"]),
+                            spreadsheet_safe_text(item["location"]), item["event_stock"], item["minimum_stock"],
+                            item["minimum_stock"] - item["event_stock"],
+                        ])
+                    self.send_csv(output.getvalue(), "lista-reposicion.csv")
+                elif path == "/api/items/differences.csv":
+                    different_items = [
+                        item for item in list_items(db)
+                        if item["crud_stock"] != item["event_stock"]
+                    ]
+                    different_items.sort(key=lambda item: (
+                        -abs(item["crud_stock"] - item["event_stock"]),
+                        normalize_search_text(item["name"]),
+                        item["id"],
+                    ))
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow([
+                        "item_id", "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos",
+                        "diferencia_crud_menos_eventos", "unidades_por_conciliar", "version_eventos",
+                    ])
+                    for item in different_items:
+                        difference = item["crud_stock"] - item["event_stock"]
+                        writer.writerow([
+                            item["id"], spreadsheet_safe_text(item["sku"]), spreadsheet_safe_text(item["name"]),
+                            spreadsheet_safe_text(item["location"]), item["crud_stock"], item["event_stock"],
+                            difference, abs(difference), item["version"],
+                        ])
+                    self.send_csv(output.getvalue(), "lista-conciliacion.csv")
                 elif path == "/api/items/template.csv":
                     output = io.StringIO(newline="")
                     csv.writer(output).writerow([
