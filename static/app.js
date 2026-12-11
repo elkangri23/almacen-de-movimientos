@@ -9,6 +9,8 @@ let historyRequestId = 0;
 let resolveImportPreview;
 let pendingInventoryUpdates = 0;
 let manualRefreshActive = false;
+let dataRefreshRequestId = 0;
+let pendingDataRefreshes = 0;
 const inventoryViewKey = "almacen.inventoryView";
 const historyViewKey = "almacen.historyView";
 let historyViewRestored = false;
@@ -18,9 +20,10 @@ function restoreInventoryView() {
     const saved = JSON.parse(localStorage.getItem(inventoryViewKey) || "null");
     if (!saved || typeof saved !== "object") return;
     if (typeof saved.search === "string") $("#inventory-search").value = saved.search.slice(0, 120);
-    if (["name", "sku", "low-stock", "stock-asc", "stock-desc", "difference"].includes(saved.sort)) $("#inventory-sort").value = saved.sort;
+    if (["name", "sku", "low-stock", "stock-asc", "stock-desc", "difference", "activity", "archived"].includes(saved.sort)) $("#inventory-sort").value = saved.sort;
     if (typeof saved.differencesOnly === "boolean") $("#inventory-differences-only").checked = saved.differencesOnly;
     if (typeof saved.lowStockOnly === "boolean") $("#inventory-low-stock-only").checked = saved.lowStockOnly;
+    if (typeof saved.noMovementsOnly === "boolean") $("#inventory-no-movements-only").checked = saved.noMovementsOnly;
     if (typeof saved.showArchived === "boolean") $("#show-archived-items").checked = saved.showArchived;
   } catch { /* La vista funciona también si el almacenamiento local está bloqueado. */ }
 }
@@ -32,6 +35,7 @@ function saveInventoryView() {
       sort: $("#inventory-sort").value,
       differencesOnly: $("#inventory-differences-only").checked,
       lowStockOnly: $("#inventory-low-stock-only").checked,
+      noMovementsOnly: $("#inventory-no-movements-only").checked,
       showArchived: $("#show-archived-items").checked,
     }));
   } catch { /* La vista funciona también si el almacenamiento local está bloqueado. */ }
@@ -42,6 +46,7 @@ function prepareActiveCatalogView() {
   $("#inventory-search").value = "";
   $("#inventory-differences-only").checked = false;
   $("#inventory-low-stock-only").checked = false;
+  $("#inventory-no-movements-only").checked = false;
   saveInventoryView();
 }
 
@@ -101,7 +106,7 @@ function restoreHistoryView() {
     if (typeof saved.toDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(saved.toDate)) {
       $("#history-to").value = saved.toDate;
     }
-    if (["1", "7", "30"].includes(saved.range)) {
+    if (["1", "7", "30", "90"].includes(saved.range)) {
       $("#history-range").value = saved.range;
       const { from, to } = datesForHistoryRange(Number(saved.range));
       $("#history-from").value = from;
@@ -159,6 +164,38 @@ function showToast(message, isError = false) {
   toastTimer = setTimeout(() => toast.classList.remove("toast-visible"), 3200);
 }
 
+function scrollToElement(element, block = "start") {
+  element.scrollIntoView({
+    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+    block,
+  });
+}
+
+async function copyToClipboard(value) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch { /* En contextos no seguros, intenta el método compatible con navegadores antiguos. */ }
+  const field = document.createElement("textarea");
+  const previousFocus = document.activeElement;
+  field.value = value;
+  field.readOnly = true;
+  field.setAttribute("aria-hidden", "true");
+  field.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+  document.body.append(field);
+  let copied = false;
+  try {
+    field.select();
+    field.setSelectionRange(0, field.value.length);
+    copied = document.execCommand("copy");
+  } catch { /* El navegador puede bloquear también execCommand. */ }
+  field.remove();
+  if (typeof previousFocus?.focus === "function") previousFocus.focus({ preventScroll: true });
+  return copied;
+}
+
 function optionsMarkup(selected = "", availableItems = items) {
   return `<option value="">Selecciona un artículo</option>${availableItems.map((item) =>
     `<option value="${item.id}" ${String(item.id) === String(selected) ? "selected" : ""}>${escapeHtml(item.sku)} · ${escapeHtml(item.name)} · ${item.event_stock} uds.</option>`
@@ -187,8 +224,13 @@ function updateMovementPreview() {
   const preview = $("#movement-preview");
   const item = items.find((row) => row.id === Number(form.elements.item_id.value));
   const rawQuantity = form.elements.quantity.value;
-  if (!item || !rawQuantity) {
+  if (!item) {
     hideStockPreview(preview);
+    return;
+  }
+  if (!rawQuantity) {
+    const minimum = item.minimum_stock > 0 ? ` · mínimo: ${item.minimum_stock} uds` : "";
+    setStockPreview(preview, `Stock actual de eventos: ${item.event_stock} uds.${minimum}`);
     return;
   }
   const quantity = Number(rawQuantity);
@@ -223,8 +265,13 @@ function updateCorrectionPreview() {
   const preview = $("#correction-preview");
   const item = items.find((row) => row.id === Number(form.elements.item_id.value));
   const rawTarget = form.elements.target_stock.value;
-  if (!item || !rawTarget) {
+  if (!item) {
     hideStockPreview(preview);
+    return;
+  }
+  if (!rawTarget) {
+    const minimum = item.minimum_stock > 0 ? ` · mínimo: ${item.minimum_stock} uds` : "";
+    setStockPreview(preview, `Stock actual de eventos: ${item.event_stock} uds.${minimum}. Introduce el recuento físico para calcular el ajuste.`);
     return;
   }
   const target = Number(rawTarget);
@@ -254,9 +301,12 @@ function renderItems() {
   const archivedItems = items.filter((item) => item.archived_at);
   const showArchived = $("#show-archived-items").checked;
   const catalogItems = showArchived ? archivedItems : activeItems;
+  const itemsWithoutMovements = catalogItems.filter((item) => !item.last_event_at).length;
+  $("#inventory-no-movements-count").textContent = `(${itemsWithoutMovements})`;
+  $("#inventory-no-movements-label").hidden = catalogItems.length === 0;
   $("#archived-item-count").textContent = `(${archivedItems.length})`;
   $("#archived-items-filter-label").hidden = archivedItems.length === 0;
-  const hasInventoryFilters = $("#inventory-search").value.trim() || $("#inventory-differences-only").checked || $("#inventory-low-stock-only").checked;
+  const hasInventoryFilters = $("#inventory-search").value.trim() || $("#inventory-differences-only").checked || $("#inventory-low-stock-only").checked || $("#inventory-no-movements-only").checked;
   $("#item-count").textContent = activeItems.length;
   $("#all-items-card").setAttribute("aria-pressed", String(!showArchived && !hasInventoryFilters));
   $("#clear-inventory-filters").hidden = !showArchived && !hasInventoryFilters;
@@ -329,7 +379,7 @@ function renderItems() {
 
   if (!items.length) {
     $("#inventory-result-count").textContent = "";
-    inventoryBody.innerHTML = '<tr><td colspan="9" class="empty">Aún no hay artículos. Crea uno para empezar.</td></tr>';
+    inventoryBody.innerHTML = '<tr><td colspan="9" class="empty">Aún no hay artículos. <button class="text-button" data-create-item type="button">Crear artículo</button></td></tr>';
     return;
   }
   if (!catalogItems.length) {
@@ -342,12 +392,14 @@ function renderItems() {
   const search = normalizeText($("#inventory-search").value.trim());
   const differencesOnly = $("#inventory-differences-only").checked;
   const lowStockOnly = $("#inventory-low-stock-only").checked;
+  const noMovementsOnly = $("#inventory-no-movements-only").checked;
   const sortMode = $("#inventory-sort").value;
   const visibleItems = catalogItems.filter((item) => {
     const matchesSearch = !search || normalizeText(`${item.name} ${item.sku} ${item.location || ""}`).includes(search);
     const hasDifference = item.crud_stock !== item.event_stock;
     const isLowStock = item.minimum_stock > 0 && item.event_stock < item.minimum_stock;
-    return matchesSearch && (!differencesOnly || hasDifference) && (!lowStockOnly || isLowStock);
+    const hasNoMovements = !item.last_event_at;
+    return matchesSearch && (!differencesOnly || hasDifference) && (!lowStockOnly || isLowStock) && (!noMovementsOnly || hasNoMovements);
   }).sort((a, b) => {
     const aName = normalizeText(a.name);
     const bName = normalizeText(b.name);
@@ -366,6 +418,8 @@ function renderItems() {
     }
     if (sortMode === "stock-asc") return a.event_stock - b.event_stock || byName;
     if (sortMode === "stock-desc") return b.event_stock - a.event_stock || byName;
+    if (sortMode === "archived") return (b.archived_at || "").localeCompare(a.archived_at || "") || byName;
+    if (sortMode === "activity") return (b.last_event_at || "").localeCompare(a.last_event_at || "") || byName;
     if (sortMode === "difference") {
       return Math.abs(b.crud_stock - b.event_stock) - Math.abs(a.crud_stock - a.event_stock) || byName;
     }
@@ -378,30 +432,50 @@ function renderItems() {
   }
   inventoryBody.innerHTML = visibleItems.map((item) => {
     const archived = Boolean(item.archived_at);
+    const archivedDate = archived ? new Date(item.archived_at) : null;
+    const archivedDateLabel = archivedDate?.toLocaleDateString("es-ES", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      timeZone: "UTC",
+    });
+    const archivedDateTime = archivedDate?.toLocaleString("es-ES", {
+      dateStyle: "medium",
+      timeStyle: "medium",
+      timeZone: "UTC",
+    });
     const lowStock = item.minimum_stock > 0 && item.event_stock < item.minimum_stock;
     const stockShortage = lowStock ? item.minimum_stock - item.event_stock : 0;
-    const stockTitle = lowStock
+    const stockThreshold = lowStock
       ? `Faltan ${stockShortage} uds. para el mínimo de ${item.minimum_stock}`
       : item.minimum_stock > 0 ? `Mínimo ${item.minimum_stock} uds.` : "Sin mínimo configurado";
+    const lastMovement = item.last_event_at
+      ? `Último movimiento: ${new Date(item.last_event_at).toLocaleString("es-ES", { dateStyle: "medium", timeStyle: "medium", timeZone: "UTC" })} UTC`
+      : "Sin movimientos registrados";
+    const lastMovementDateLabel = item.last_event_at
+      ? new Date(item.last_event_at).toLocaleDateString("es-ES", { dateStyle: "medium", timeZone: "UTC" })
+      : "Sin mov.";
+    const stockTitle = `${stockThreshold} · ${lastMovement}`;
     const locationCell = archived
       ? escapeHtml(item.location || "Sin ubicación")
-      : `<div class="crud-control"><input data-item-location="${item.id}" type="text" maxlength="80" value="${escapeHtml(item.location || "")}" aria-label="Ubicación de ${escapeHtml(item.name)}" placeholder="Sin ubicación"></div>`;
+      : `<div class="crud-control"><input data-item-location="${item.id}" type="text" maxlength="80" value="${escapeHtml(item.location || "")}" aria-label="Ubicación de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape" placeholder="Sin ubicación"></div>`;
     const crudCell = archived
       ? item.crud_stock
-      : `<div class="crud-control"><input data-crud-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.crud_stock}" aria-label="Stock CRUD de ${escapeHtml(item.name)}"></div>`;
+      : `<div class="crud-control"><input data-crud-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.crud_stock}" aria-label="Stock CRUD de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape"></div>`;
     const minimumCell = archived
       ? item.minimum_stock
-      : `<div class="crud-control"><input data-minimum-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.minimum_stock}" aria-label="Stock mínimo de ${escapeHtml(item.name)}"></div>`;
+      : `<div class="crud-control"><input data-minimum-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.minimum_stock}" aria-label="Stock mínimo de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape"></div>`;
+    const stockDescriptionId = `stock-description-${item.id}`;
     const historyAction = `<button class="history-action" data-history-item="${item.id}" type="button" aria-label="Ver historial de ${escapeHtml(item.name)}">Historial</button>`;
     const actions = archived
-      ? `${historyAction}<button class="archive-action" data-toggle-archive="${item.id}" data-archived="false" type="button">Restaurar</button>`
-      : `${historyAction}${lowStock ? `<button class="restock-action" data-replenish="${item.id}" title="Preparar entrada de ${stockShortage} unidades" aria-label="Reponer ${stockShortage} unidades de ${escapeHtml(item.name)}" type="button">＋ Reponer ${stockShortage}</button>` : ""}<button class="edit-item-action" data-edit-item="${item.id}" type="button">Editar</button><button class="row-action" data-correct="${item.id}" title="Ajustar stock" aria-label="Ajustar stock de ${escapeHtml(item.name)}">↗</button><button class="archive-action" data-toggle-archive="${item.id}" data-archived="true" type="button">Archivar</button>`;
+      ? `${historyAction}<button class="archive-action" data-toggle-archive="${item.id}" data-archived="false" aria-label="Restaurar artículo ${escapeHtml(item.name)}" type="button">Restaurar</button>`
+      : `${historyAction}${lowStock ? `<button class="restock-action" data-replenish="${item.id}" title="Preparar entrada de ${stockShortage} unidades" aria-label="Reponer ${stockShortage} unidades de ${escapeHtml(item.name)}" type="button">＋ Reponer ${stockShortage}</button>` : ""}<button class="row-action" data-move-item="${item.id}" title="Registrar movimiento" aria-label="Registrar movimiento para ${escapeHtml(item.name)}" type="button">±</button><button class="edit-item-action" data-edit-item="${item.id}" aria-label="Editar ${escapeHtml(item.name)}" type="button">Editar</button><button class="row-action" data-correct="${item.id}" title="Ajustar stock" aria-label="Ajustar stock de ${escapeHtml(item.name)}">↗</button><button class="archive-action" data-toggle-archive="${item.id}" data-archived="true" aria-label="Archivar artículo ${escapeHtml(item.name)}" type="button">Archivar</button>`;
     return `<tr class="${archived ? "archived-item-row" : ""}">
-      <td class="name-cell"><span class="item-avatar">${escapeHtml(item.name.trim().charAt(0).toUpperCase())}</span><strong>${escapeHtml(item.name)}</strong>${archived ? '<small class="archived-label">Archivado</small>' : ""}</td>
+      <td class="name-cell"><span class="item-avatar">${escapeHtml(item.name.trim().charAt(0).toUpperCase())}</span><strong>${escapeHtml(item.name)}</strong>${archived ? `<small class="archived-label" title="Archivado el ${escapeHtml(archivedDateTime)} UTC">Archivado · ${escapeHtml(archivedDateLabel)}</small>` : ""}</td>
       <td><button class="sku-copy-button" type="button" data-copy-sku="${escapeHtml(item.sku)}" aria-label="Copiar código SKU ${escapeHtml(item.sku)}">${escapeHtml(item.sku)}</button></td>
       <td>${locationCell}</td>
       <td>${crudCell}</td>
-      <td><span class="stock-pill ${lowStock ? "stock-low" : ""}" title="${stockTitle}">${item.event_stock}<small> uds.</small></span></td>
+      <td><span class="stock-pill ${lowStock ? "stock-low" : ""}" title="${escapeHtml(stockTitle)}">${item.event_stock}<small> uds.</small></span><small class="last-event-date" aria-hidden="true">${escapeHtml(lastMovementDateLabel)}</small><span class="visually-hidden" id="${stockDescriptionId}">${escapeHtml(stockTitle)}</span></td>
       <td>${minimumCell}</td>
       <td><span class="difference-pill ${item.crud_stock === item.event_stock ? "same" : item.crud_stock > item.event_stock ? "positive" : "negative"}" title="CRUD menos eventos">${item.crud_stock > item.event_stock ? "+" : ""}${item.crud_stock - item.event_stock}</span></td>
       <td><span class="version">v${item.version}</span></td>
@@ -433,6 +507,7 @@ function updateInventoryExportLink() {
   const searchTerm = $("#inventory-search").value.trim();
   const differencesOnly = $("#inventory-differences-only").checked;
   const lowStockOnly = $("#inventory-low-stock-only").checked;
+  const noMovementsOnly = $("#inventory-no-movements-only").checked;
   const archivedOnly = $("#show-archived-items").checked;
   const sortOrder = $("#inventory-sort").value;
   const params = new URLSearchParams();
@@ -440,6 +515,7 @@ function updateInventoryExportLink() {
   if (searchTerm) params.set("q", searchTerm);
   if (differencesOnly) params.set("differences_only", "true");
   if (lowStockOnly) params.set("low_stock", "true");
+  if (noMovementsOnly) params.set("no_movements", "true");
   if (archivedOnly) params.set("archived_only", "true");
   const query = params.toString();
   $("#inventory-export-csv").href = `/api/items/export.csv${query ? `?${query}` : ""}`;
@@ -511,28 +587,36 @@ async function loadHistory({ append = false } = {}) {
   if (toDate) params.set("to", toDate);
   if (append && historyCursor) params.set("before_id", historyCursor);
   const requestId = ++historyRequestId;
+  historyList.setAttribute("aria-busy", "true");
   let result;
   try { result = await api(`/api/events?${params}`); }
   catch (error) {
-    if (requestId !== historyRequestId) return;
+    if (requestId !== historyRequestId) return null;
+    historyList.removeAttribute("aria-busy");
     throw error;
   }
-  if (requestId !== historyRequestId) return;
+  if (requestId !== historyRequestId) return null;
   const { events, total_count: totalCount, matching_count: matchingCount, has_more: hasMore, next_before_id: nextBeforeId } = result;
   $("#event-count").textContent = totalCount;
   const hasFilters = itemId || eventType || direction || searchTerm || fromDate || toDate;
   const alreadyLoaded = append ? historyList.querySelectorAll(".event-row").length : 0;
   if (!events.length) {
     if (!append) {
+      const hasActiveItems = items.some((item) => !item.archived_at);
       const emptyMessage = hasFilters
         ? "No hay movimientos que coincidan con los filtros."
-        : "Todavía no hay movimientos. Registra una entrada o un consumo.";
+        : hasActiveItems
+          ? 'Todavía no hay movimientos. <button class="text-button" data-start-movement type="button">Registrar movimiento</button>'
+          : items.length
+            ? "No hay artículos activos para registrar movimientos. Restaura uno desde el inventario."
+            : "Crea un artículo antes de registrar movimientos.";
       historyList.innerHTML = `<div class="empty">${emptyMessage}</div>`;
       $("#history-result-count").textContent = hasFilters ? "0 coincidencias" : "0 movimientos";
       $("#history-latest").hidden = true;
     }
     $("#history-more").hidden = true;
-    return;
+    historyList.removeAttribute("aria-busy");
+    return 0;
   }
   const markup = events.map(renderEvent).join("");
   if (append) historyList.insertAdjacentHTML("beforeend", markup);
@@ -545,6 +629,8 @@ async function loadHistory({ append = false } = {}) {
   historyCursor = nextBeforeId;
   $("#history-latest").hidden = !append;
   $("#history-more").hidden = !hasMore;
+  historyList.removeAttribute("aria-busy");
+  return events.length;
 }
 
 function setDataRefreshStatus(error = null) {
@@ -562,22 +648,29 @@ function setDataRefreshStatus(error = null) {
 }
 
 async function refresh() {
+  const requestId = ++dataRefreshRequestId;
+  pendingDataRefreshes += 1;
+  inventoryBody.setAttribute("aria-busy", "true");
   $("#data-refresh-status").textContent = "Actualizando…";
   $("#data-refresh-status").classList.remove("refresh-error");
   try {
-    await refreshData();
-    setDataRefreshStatus();
+    await refreshData(requestId);
+    if (requestId === dataRefreshRequestId) setDataRefreshStatus();
   } catch (error) {
-    setDataRefreshStatus(error);
+    if (requestId === dataRefreshRequestId) setDataRefreshStatus(error);
     throw error;
+  } finally {
+    pendingDataRefreshes = Math.max(0, pendingDataRefreshes - 1);
+    if (!pendingDataRefreshes) inventoryBody.removeAttribute("aria-busy");
   }
 }
 
-async function refreshData() {
+async function refreshData(requestId) {
   const [{ items: result }, projection] = await Promise.all([
     api("/api/items?include_archived=true"),
     api("/api/projection/status"),
   ]);
+  if (requestId !== dataRefreshRequestId) return;
   items = result;
   const projectionCard = $("#projection-card");
   const hasInvalidSequence = projection.mismatches.some((item) => !item.version_sequence_valid);
@@ -620,10 +713,14 @@ async function refreshData() {
 
 async function submitForm(form, pathFor, bodyFor, successMessage) {
   const button = form.querySelector('button[type="submit"]');
+  const formData = new FormData(form);
+  const lockedControls = [...form.querySelectorAll("input, select, textarea, button:not([type='submit'])")];
+  const previousDisabledState = lockedControls.map((control) => control.disabled);
   form.dataset.saving = "true";
+  form.setAttribute("aria-busy", "true");
   button.disabled = true;
+  lockedControls.forEach((control) => { control.disabled = true; });
   try {
-    const formData = new FormData(form);
     const body = bodyFor(formData);
     if (form === $("#movement-form") || form === $("#correction-form")) {
       if (!form.dataset.eventId) form.dataset.eventId = crypto.randomUUID();
@@ -653,6 +750,8 @@ async function submitForm(form, pathFor, bodyFor, successMessage) {
     if (error.message.includes("stock cambió")) await refresh().catch(() => {});
   } finally {
     delete form.dataset.saving;
+    form.removeAttribute("aria-busy");
+    lockedControls.forEach((control, index) => { control.disabled = previousDisabledState[index]; });
     button.disabled = form.dataset.previewInvalid === "true";
   }
 }
@@ -686,6 +785,43 @@ for (const form of [$("#movement-form"), $("#correction-form")]) {
   });
 }
 
+document.querySelectorAll("[data-clear-form]").forEach((button) => {
+  button.addEventListener("click", () => {
+    const form = button.closest("form");
+    if (!form || form.dataset.saving) return;
+    form.reset();
+    delete form.dataset.eventId;
+    if (form === $("#movement-form")) updateMovementPreview();
+    else updateCorrectionPreview();
+    form.elements.item_id.focus();
+    showToast("Formulario vaciado");
+  });
+});
+
+function itemFormHasDraft() {
+  if (!$("#item-dialog").open) return false;
+  const form = $("#item-form");
+  const item = items.find((row) => row.id === Number(form.dataset.itemId));
+  return form.dataset.itemId
+    ? Boolean(item && (form.elements.sku.value !== item.sku || form.elements.name.value !== item.name))
+    : Boolean(form.elements.sku.value.trim() || form.elements.name.value.trim() || form.elements.location.value.trim() || form.elements.minimum_stock.value !== "0");
+}
+
+function requestItemDialogClose() {
+  if ($("#item-form").dataset.saving) {
+    showToast("El artículo se está guardando; espera a que termine.", true);
+    return;
+  }
+  if (itemFormHasDraft() && !window.confirm("¿Descartar los cambios sin guardar de este artículo?")) return;
+  $("#item-dialog").close();
+}
+
+$("#item-dialog").addEventListener("cancel", (event) => {
+  if (!itemFormHasDraft()) return;
+  event.preventDefault();
+  requestItemDialogClose();
+});
+
 window.addEventListener("beforeunload", (event) => {
   const movementForm = $("#movement-form");
   const correctionForm = $("#correction-form");
@@ -705,14 +841,7 @@ window.addEventListener("beforeunload", (event) => {
     if (input.dataset.crudStock !== undefined) return hasChangedNumber(input.value, item.crud_stock);
     return hasChangedNumber(input.value, item.minimum_stock);
   });
-  const itemForm = $("#item-form");
-  let hasItemDraft = false;
-  if ($("#item-dialog").open) {
-    const item = items.find((row) => row.id === Number(itemForm.dataset.itemId));
-    hasItemDraft = itemForm.dataset.itemId
-      ? Boolean(item && (itemForm.elements.sku.value !== item.sku || itemForm.elements.name.value !== item.name))
-      : Boolean(itemForm.elements.sku.value.trim() || itemForm.elements.name.value.trim() || itemForm.elements.location.value.trim() || itemForm.elements.minimum_stock.value !== "0");
-  }
+  const hasItemDraft = itemFormHasDraft();
   if (!hasMovementDraft && !hasCorrectionDraft && !hasInventoryDraft && !hasItemDraft) return;
   event.preventDefault();
   event.returnValue = "";
@@ -775,14 +904,17 @@ $("#confirm-import-preview").addEventListener("click", () => finishImportPreview
 
 $("#import-items-csv").addEventListener("change", async (event) => {
   const input = event.currentTarget;
+  const status = $("#import-status");
   const file = input.files?.[0];
   if (!file) return;
   if (file.size > 1_000_000) {
+    status.textContent = "No se pudo importar: el CSV supera 1 MB.";
     showToast("El CSV no puede superar 1 MB", true);
     input.value = "";
     return;
   }
   input.disabled = true;
+  status.textContent = "Leyendo y validando CSV…";
   try {
     const csvContent = await file.text();
     const preview = await api("/api/items/import.csv/preview", {
@@ -790,8 +922,13 @@ $("#import-items-csv").addEventListener("change", async (event) => {
       headers: { "Content-Type": "text/csv; charset=utf-8" },
       body: csvContent,
     });
+    status.textContent = "CSV validado. Revisa la vista previa.";
     const confirmed = await openImportPreview(preview, file.name);
-    if (!confirmed) return;
+    if (!confirmed) {
+      status.textContent = "Importación cancelada.";
+      return;
+    }
+    status.textContent = "Importando artículos…";
     const result = await api("/api/items/import.csv", {
       method: "POST",
       headers: { "Content-Type": "text/csv; charset=utf-8" },
@@ -804,16 +941,41 @@ $("#import-items-csv").addEventListener("change", async (event) => {
     prepareActiveCatalogView();
     try {
       await refresh();
-      showToast(`${result.items_created} artículos importados; ${result.events_created} stocks iniciales registrados${ignoredMessage}`);
+      const message = `${result.items_created} artículos importados; ${result.events_created} stocks iniciales registrados${ignoredMessage}`;
+      status.textContent = message;
+      showToast(message);
     } catch {
-      showToast(`${result.items_created} artículos importados, pero no se pudo actualizar la vista. Recarga la página.${ignoredMessage}`, true);
+      const message = `${result.items_created} artículos importados, pero no se pudo actualizar la vista. Recarga la página.${ignoredMessage}`;
+      status.textContent = message;
+      showToast(message, true);
     }
   } catch (error) {
+    status.textContent = `No se pudo importar el CSV: ${error.message}`;
     showToast(error.message, true);
   } finally {
     input.disabled = false;
     input.value = "";
+    input.focus({ preventScroll: true });
   }
+});
+
+inventoryBody.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  const input = event.target.closest("[data-item-location], [data-crud-stock], [data-minimum-stock]");
+  if (!input) return;
+  const itemId = Number(input.dataset.itemLocation ?? input.dataset.crudStock ?? input.dataset.minimumStock);
+  const item = items.find((row) => row.id === itemId);
+  if (!item) return;
+  const savedValue = input.dataset.itemLocation !== undefined
+    ? item.location || ""
+    : input.dataset.crudStock !== undefined
+      ? item.crud_stock
+      : item.minimum_stock;
+  if (input.value === String(savedValue)) return;
+  event.preventDefault();
+  input.value = String(savedValue);
+  input.blur();
+  showToast("Cambios descartados");
 });
 
 inventoryBody.addEventListener("change", async (event) => {
@@ -894,6 +1056,10 @@ inventoryBody.addEventListener("change", async (event) => {
 });
 
 inventoryBody.addEventListener("click", async (event) => {
+  if (event.target.closest("[data-create-item]")) {
+    $("#new-item-button").click();
+    return;
+  }
   if (event.target.closest("[data-show-archived]")) {
     $("#show-archived-items").checked = true;
     renderItems();
@@ -905,10 +1071,8 @@ inventoryBody.addEventListener("click", async (event) => {
   }
   const copySkuButton = event.target.closest("[data-copy-sku]");
   if (copySkuButton) {
-    if (!navigator.clipboard?.writeText) return showToast("Portapapeles no disponible en este navegador", true);
-    navigator.clipboard.writeText(copySkuButton.dataset.copySku)
-      .then(() => showToast("Código SKU copiado"))
-      .catch(() => showToast("No se pudo copiar el código SKU", true));
+    copyToClipboard(copySkuButton.dataset.copySku)
+      .then((copied) => showToast(copied ? "Código SKU copiado" : "No se pudo copiar el código SKU", !copied));
     return;
   }
   const historyButton = event.target.closest("[data-history-item]");
@@ -916,10 +1080,7 @@ inventoryBody.addEventListener("click", async (event) => {
     $("#history-filter").value = historyButton.dataset.historyItem;
     updateHistoryFilters();
     $("#history-filter").focus({ preventScroll: true });
-    document.querySelector(".history-heading").scrollIntoView({
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-      block: "start",
-    });
+    scrollToElement(document.querySelector(".history-heading"));
     return;
   }
   const editButton = event.target.closest("[data-edit-item]");
@@ -964,6 +1125,23 @@ inventoryBody.addEventListener("click", async (event) => {
     }
     return;
   }
+  const movementButton = event.target.closest("[data-move-item]");
+  if (movementButton) {
+    const item = items.find((row) => row.id === Number(movementButton.dataset.moveItem));
+    if (!item || item.archived_at) return;
+    const form = $("#movement-form");
+    if (form.elements.item_id.value || form.elements.quantity.value || form.elements.reason.value.trim()) {
+      showToast("Hay un movimiento sin guardar; vacía el formulario antes de cambiar de artículo", true);
+      return;
+    }
+    delete form.dataset.eventId;
+    form.elements.item_id.value = String(item.id);
+    form.elements.type.value = "RECEIPT";
+    updateMovementPreview();
+    scrollToElement(form, "center");
+    form.elements.quantity.focus();
+    return;
+  }
   const replenishButton = event.target.closest("[data-replenish]");
   if (replenishButton) {
     const item = items.find((row) => row.id === Number(replenishButton.dataset.replenish));
@@ -979,31 +1157,49 @@ inventoryBody.addEventListener("click", async (event) => {
     form.elements.quantity.value = String(item.minimum_stock - item.event_stock);
     form.elements.reason.value = "Reposición hasta el stock mínimo";
     updateMovementPreview();
-    form.scrollIntoView({ behavior: "smooth", block: "center" });
+    scrollToElement(form, "center");
     form.elements.quantity.focus();
     return;
   }
   const correctButton = event.target.closest("[data-correct]");
   if (!correctButton) return;
   try {
-    $("#correction-form").elements.item_id.value = correctButton.dataset.correct;
+    const form = $("#correction-form");
+    if (form.elements.item_id.value || form.elements.target_stock.value || form.elements.reason.value.trim()) {
+      showToast("Hay un ajuste sin guardar; vacía el formulario antes de cambiar de artículo", true);
+      return;
+    }
+    delete form.dataset.eventId;
+    form.elements.item_id.value = correctButton.dataset.correct;
     updateCorrectionPreview();
-    $("#correction-form").elements.target_stock.focus();
-    $("#correction-form").scrollIntoView({ behavior: "smooth", block: "center" });
+    scrollToElement(form, "center");
+    form.elements.target_stock.focus();
   } catch (error) { showToast(error.message, true); }
 });
 
 $("#inventory-search").addEventListener("input", renderItems);
+$("#inventory-search").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !event.currentTarget.value) return;
+  event.preventDefault();
+  event.currentTarget.value = "";
+  renderItems();
+});
 $("#inventory-sort").addEventListener("change", renderItems);
 $("#inventory-differences-only").addEventListener("change", renderItems);
 $("#inventory-low-stock-only").addEventListener("change", renderItems);
+$("#inventory-no-movements-only").addEventListener("change", renderItems);
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) return;
+  const target = event.target;
+  if (target.isContentEditable || target.matches("input, textarea, select") || document.querySelector("dialog[open]")) return;
+  event.preventDefault();
+  $("#inventory-search").focus({ preventScroll: true });
+  scrollToElement(document.querySelector(".workspace"));
+});
 $("#clear-inventory-filters").addEventListener("click", clearInventoryFilters);
 function navigateToInventory() {
   $("#inventory-search").focus({ preventScroll: true });
-  document.querySelector(".workspace").scrollIntoView({
-    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-    block: "start",
-  });
+  scrollToElement(document.querySelector(".workspace"));
 }
 
 $("#all-items-card").addEventListener("click", () => {
@@ -1068,7 +1264,20 @@ $("#history-search").addEventListener("input", () => {
   clearTimeout(historySearchTimer);
   historySearchTimer = setTimeout(updateHistoryFilters, 250);
 });
+$("#history-search").addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !event.currentTarget.value) return;
+  event.preventDefault();
+  event.currentTarget.value = "";
+  clearTimeout(historySearchTimer);
+  updateHistoryFilters();
+});
 historyList.addEventListener("click", (event) => {
+  if (event.target.closest("[data-start-movement]")) {
+    const form = $("#movement-form");
+    scrollToElement(form, "center");
+    form.elements.item_id.focus();
+    return;
+  }
   const detailsButton = event.target.closest("[data-event-details]");
   if (detailsButton) {
     openEventDetails(detailsButton.dataset.eventDetails);
@@ -1076,10 +1285,8 @@ historyList.addEventListener("click", (event) => {
   }
   const copyButton = event.target.closest("[data-copy-event-id]");
   if (copyButton) {
-    if (!navigator.clipboard?.writeText) return showToast("Portapapeles no disponible en este navegador", true);
-    navigator.clipboard.writeText(copyButton.dataset.copyEventId)
-      .then(() => showToast("UUID copiado"))
-      .catch(() => showToast("No se pudo copiar el UUID", true));
+    copyToClipboard(copyButton.dataset.copyEventId)
+      .then((copied) => showToast(copied ? "UUID copiado" : "No se pudo copiar el UUID", !copied));
     return;
   }
 });
@@ -1097,18 +1304,50 @@ $("#clear-history-filters").addEventListener("click", () => {
 });
 $("#history-more").addEventListener("click", async (event) => {
   const button = event.currentTarget;
+  const status = $("#history-page-status");
   button.disabled = true;
-  try { await loadHistory({ append: true }); }
-  catch (error) { showToast(error.message, true); }
-  finally { button.disabled = false; }
+  button.setAttribute("aria-busy", "true");
+  status.textContent = "Cargando movimientos anteriores…";
+  try {
+    const loadedCount = await loadHistory({ append: true });
+    if (loadedCount !== null) {
+      status.textContent = loadedCount
+        ? `Se cargaron ${loadedCount} movimientos anteriores.`
+        : "No hay más movimientos anteriores.";
+    } else status.textContent = "";
+  } catch (error) {
+    status.textContent = "No se pudieron cargar los movimientos anteriores.";
+    showToast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
 });
-$("#history-latest").addEventListener("click", () => {
+$("#history-latest").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
   const heading = $("#history-heading-title");
-  heading.focus({ preventScroll: true });
-  heading.scrollIntoView({
-    behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-    block: "start",
-  });
+  const status = $("#history-page-status");
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  status.textContent = "Cargando los movimientos más recientes…";
+  try {
+    const loadedCount = await loadHistory();
+    if (loadedCount === null) {
+      status.textContent = "";
+      return;
+    }
+    status.textContent = loadedCount
+      ? "Se muestran los movimientos más recientes."
+      : "No hay movimientos para mostrar con estos filtros.";
+    heading.focus({ preventScroll: true });
+    scrollToElement(heading);
+  } catch (error) {
+    status.textContent = "No se pudieron cargar los movimientos más recientes.";
+    showToast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
 });
 $("#rebuild-button").addEventListener("click", async () => {
   const button = $("#rebuild-button");
@@ -1148,6 +1387,7 @@ $("#new-item-button").addEventListener("click", () => {
   $("#item-dialog-title").textContent = "Añadir artículo";
   $("#save-item").textContent = "Crear artículo";
   $("#item-dialog").showModal();
+  form.elements.sku.focus();
 });
 $("#demo-seed").addEventListener("click", async (event) => {
   const button = event.currentTarget;
@@ -1161,8 +1401,8 @@ $("#demo-seed").addEventListener("click", async (event) => {
     await refresh().catch(() => {});
   } finally { button.disabled = false; }
 });
-$(".dialog-close").addEventListener("click", () => $("#item-dialog").close());
-$("#cancel-item").addEventListener("click", () => $("#item-dialog").close());
+$(".dialog-close").addEventListener("click", requestItemDialogClose);
+$("#cancel-item").addEventListener("click", requestItemDialogClose);
 document.querySelectorAll("[data-close-event-dialog]").forEach((button) => {
   button.addEventListener("click", () => $("#event-dialog").close());
 });

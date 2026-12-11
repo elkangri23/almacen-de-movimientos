@@ -92,6 +92,10 @@ def connect() -> sqlite3.Connection:
     return db
 
 
+def utc_file_timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%fZ")
+
+
 def create_database_backup() -> tuple[bytes, str]:
     source = connect()
     try:
@@ -108,8 +112,12 @@ def create_database_backup() -> tuple[bytes, str]:
             payload = backup_path.read_bytes()
     finally:
         source.close()
-    filename = f"almacen-copia-{datetime.now(timezone.utc):%Y%m%d-%H%M%SZ}.sqlite"
+    filename = f"almacen-copia-{utc_file_timestamp()}.sqlite"
     return payload, filename
+
+
+def csv_snapshot_filename(stem: str) -> str:
+    return f"{stem}-{utc_file_timestamp()}.csv"
 
 
 def initialize() -> None:
@@ -149,6 +157,7 @@ def initialize() -> None:
                 UNIQUE(item_id, version)
             );
             CREATE INDEX IF NOT EXISTS idx_events_item_id ON stock_events(item_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_events_item_occurred_at ON stock_events(item_id, occurred_at DESC);
             CREATE TRIGGER IF NOT EXISTS stock_events_reject_update
             BEFORE UPDATE ON stock_events
             BEGIN
@@ -416,7 +425,8 @@ def get_item(db: sqlite3.Connection, item_id: int) -> dict:
         """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.minimum_stock, i.archived_at, i.created_at,
                   COALESCE(p.quantity, 0) AS event_stock,
                   COALESCE(p.version, 0) AS version,
-                  p.updated_at AS projection_updated_at
+                  p.updated_at AS projection_updated_at,
+                  (SELECT MAX(e.occurred_at) FROM stock_events e WHERE e.item_id=i.id) AS last_event_at
            FROM items i LEFT JOIN stock_projection p ON p.item_id = i.id
            WHERE i.id = ?""",
         (item_id,),
@@ -432,7 +442,8 @@ def list_items(db: sqlite3.Connection, include_archived: bool = False) -> list[d
         f"""SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.minimum_stock, i.archived_at, i.created_at,
                   COALESCE(p.quantity, 0) AS event_stock,
                   COALESCE(p.version, 0) AS version,
-                  p.updated_at AS projection_updated_at
+                  p.updated_at AS projection_updated_at,
+                  (SELECT MAX(e.occurred_at) FROM stock_events e WHERE e.item_id=i.id) AS last_event_at
            FROM items i LEFT JOIN stock_projection p ON p.item_id = i.id
            {archived_filter}
            ORDER BY i.name COLLATE NOCASE, i.id"""
@@ -708,6 +719,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -718,6 +730,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -777,6 +790,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", f"{content_type}; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(payload)
             return
@@ -788,6 +803,7 @@ class Handler(BaseHTTPRequestHandler):
                     search_term = params.get("q", [""])[0].strip()
                     differences_only = params.get("differences_only", ["false"])[0]
                     low_stock_only = params.get("low_stock", ["false"])[0]
+                    no_movements_only = params.get("no_movements", ["false"])[0]
                     archived_only = params.get("archived_only", ["false"])[0]
                     sort_order = params.get("sort", ["name"])[0]
                     if len(search_term) > 120:
@@ -796,6 +812,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise DomainError("differences_only debe ser true o false")
                     if low_stock_only not in {"true", "false"}:
                         raise DomainError("low_stock debe ser true o false")
+                    if no_movements_only not in {"true", "false"}:
+                        raise DomainError("no_movements debe ser true o false")
                     if archived_only not in {"true", "false"}:
                         raise DomainError("archived_only debe ser true o false")
                     order_by = {
@@ -805,18 +823,21 @@ class Handler(BaseHTTPRequestHandler):
                         "stock-asc": "COALESCE(p.quantity, 0), normalize_search_text(i.name), i.id",
                         "stock-desc": "COALESCE(p.quantity, 0) DESC, normalize_search_text(i.name), i.id",
                         "difference": "ABS(i.crud_stock - COALESCE(p.quantity, 0)) DESC, normalize_search_text(i.name), i.id",
+                        "activity": "last_event_at DESC, normalize_search_text(i.name), i.id",
+                        "archived": "i.archived_at DESC, normalize_search_text(i.name), i.id",
                     }.get(sort_order)
                     if order_by is None:
-                        raise DomainError("sort debe ser name, sku, low-stock, stock-asc, stock-desc o difference")
+                        raise DomainError("sort debe ser name, sku, low-stock, stock-asc, stock-desc, difference, activity o archived")
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
-                        "item_id", "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos", "stock_minimo", "stock_bajo", "unidades_por_reponer", "archivado",
-                        "diferencia_crud_menos_eventos", "version_eventos",
+                        "item_id", "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos", "stock_minimo", "stock_bajo", "unidades_por_reponer", "archivado", "archivado_en_utc",
+                        "diferencia_crud_menos_eventos", "version_eventos", "tiene_movimientos", "ultimo_movimiento_utc",
                     ])
                     query = """SELECT i.id, i.sku, i.name, i.location, i.crud_stock, i.archived_at,
                                   COALESCE(p.quantity, 0) AS event_stock,
-                                  COALESCE(p.version, 0) AS version, i.minimum_stock
+                                  COALESCE(p.version, 0) AS version, i.minimum_stock,
+                                  (SELECT MAX(e.occurred_at) FROM stock_events e WHERE e.item_id=i.id) AS last_event_at
                            FROM items i LEFT JOIN stock_projection p ON p.item_id=i.id
                            """
                     clauses = []
@@ -829,6 +850,8 @@ class Handler(BaseHTTPRequestHandler):
                         clauses.append("i.crud_stock != COALESCE(p.quantity, 0)")
                     if low_stock_only == "true":
                         clauses.append("i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock")
+                    if no_movements_only == "true":
+                        clauses.append("NOT EXISTS (SELECT 1 FROM stock_events e WHERE e.item_id=i.id)")
                     clauses.append("i.archived_at IS NOT NULL" if archived_only == "true" else "i.archived_at IS NULL")
                     if clauses:
                         query += " WHERE " + " AND ".join(clauses)
@@ -844,9 +867,11 @@ class Handler(BaseHTTPRequestHandler):
                             max(0, row["minimum_stock"] - row["event_stock"])
                             if row["minimum_stock"] > 0 and row["archived_at"] is None else 0,
                             row["archived_at"] is not None,
+                            row["archived_at"] or "",
                             row["crud_stock"] - row["event_stock"], row["version"],
+                            row["last_event_at"] is not None, row["last_event_at"] or "",
                         ])
-                    self.send_csv(output.getvalue(), "comparacion-almacen.csv")
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("comparacion-almacen"))
                 elif path == "/api/items/restock.csv":
                     restock_items = [
                         item for item in list_items(db)
@@ -860,15 +885,15 @@ class Handler(BaseHTTPRequestHandler):
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
-                        "codigo", "articulo", "ubicacion", "stock_eventos", "stock_minimo", "unidades_por_reponer",
+                        "item_id", "codigo", "articulo", "ubicacion", "stock_eventos", "stock_minimo", "unidades_por_reponer",
                     ])
                     for item in restock_items:
                         writer.writerow([
-                            spreadsheet_safe_text(item["sku"]), spreadsheet_safe_text(item["name"]),
+                            item["id"], spreadsheet_safe_text(item["sku"]), spreadsheet_safe_text(item["name"]),
                             spreadsheet_safe_text(item["location"]), item["event_stock"], item["minimum_stock"],
                             item["minimum_stock"] - item["event_stock"],
                         ])
-                    self.send_csv(output.getvalue(), "lista-reposicion.csv")
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("lista-reposicion"))
                 elif path == "/api/items/differences.csv":
                     different_items = [
                         item for item in list_items(db)
@@ -892,7 +917,7 @@ class Handler(BaseHTTPRequestHandler):
                             spreadsheet_safe_text(item["location"]), item["crud_stock"], item["event_stock"],
                             difference, abs(difference), item["version"],
                         ])
-                    self.send_csv(output.getvalue(), "lista-conciliacion.csv")
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("lista-conciliacion"))
                 elif path == "/api/items/template.csv":
                     output = io.StringIO(newline="")
                     csv.writer(output).writerow([
@@ -960,7 +985,7 @@ class Handler(BaseHTTPRequestHandler):
                             "" if row["target_stock"] is None else row["target_stock"],
                             spreadsheet_safe_text(row["reason"]),
                         ])
-                    self.send_csv(output.getvalue(), "almacen-movimientos.csv")
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("almacen-movimientos"))
                 elif path == "/api/health":
                     self.send_json(200, {"status": "ok"})
                 elif path == "/api/projection/status":

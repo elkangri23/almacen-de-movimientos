@@ -11,6 +11,9 @@
   <link rel="stylesheet" href="/status.css">
 </head>
 <body>
+  <a class="skip-link" href="#inventory-heading">Saltar al inventario</a>
+  <a class="skip-link" href="#movement-heading">Saltar al formulario de movimientos</a>
+  <a class="skip-link" href="#history-heading-title">Saltar al historial</a>
   <header class="topbar">
     <a class="brand" href="/" aria-label="Almacén, inicio"><span class="brand-mark">A</span><span>Almacén<span class="brand-light"> / movimientos</span></span></a>
     <div class="top-meta"><span class="live-dot"></span> DEMO LOCAL <span class="meta-divider"></span> EVENT SOURCING</div>
@@ -38,14 +41,15 @@
 
     <section class="workspace">
       <div class="section-heading">
-        <div><div class="eyebrow">01 / INVENTARIO</div><h2>Artículos</h2></div>
-        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><button class="button button-quiet" id="refresh-data-button" type="button">↻ Actualizar datos</button><span id="data-refresh-status" class="data-refresh-status" role="status" aria-live="polite">Consultando…</span><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" type="file" accept=".csv,text/csv" hidden></label><a class="button button-quiet" id="difference-export-csv" href="/api/items/differences.csv" hidden>Lista de conciliación CSV</a><a class="button button-quiet" id="restock-export-csv" href="/api/items/restock.csv" hidden>Lista de reposición CSV</a><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><a class="button button-quiet" href="/api/backup.sqlite">Copia de seguridad SQLite</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
+        <div><div class="eyebrow">01 / INVENTARIO</div><h2 id="inventory-heading" tabindex="-1">Artículos</h2></div>
+        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><button class="button button-quiet" id="refresh-data-button" type="button">↻ Actualizar datos</button><span id="data-refresh-status" class="data-refresh-status" role="status" aria-live="polite">Consultando…</span><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="import-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="difference-export-csv" href="/api/items/differences.csv" hidden>Lista de conciliación CSV</a><a class="button button-quiet" id="restock-export-csv" href="/api/items/restock.csv" hidden>Lista de reposición CSV</a><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><a class="button button-quiet" href="/api/backup.sqlite">Copia de seguridad SQLite</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
       </div>
       <div class="inventory-filters">
-        <label class="inventory-search-label">BUSCAR<input id="inventory-search" type="search" maxlength="120" placeholder="Nombre, código o ubicación" aria-label="Buscar artículos por nombre, código o ubicación"></label>
-        <label class="inventory-sort-label">ORDENAR<select id="inventory-sort"><option value="name">Nombre A–Z</option><option value="sku">Código A–Z</option><option value="low-stock">Stock bajo primero</option><option value="stock-asc">Menos unidades</option><option value="stock-desc">Más unidades</option><option value="difference">Mayor diferencia</option></select></label>
+        <label class="inventory-search-label">BUSCAR <kbd class="inventory-shortcut-key" aria-hidden="true">/</kbd><input id="inventory-search" type="search" maxlength="120" placeholder="Nombre, código o ubicación" aria-label="Buscar artículos por nombre, código o ubicación" aria-keyshortcuts="/ Escape"></label>
+        <label class="inventory-sort-label">ORDENAR<select id="inventory-sort"><option value="name">Nombre A–Z</option><option value="sku">Código A–Z</option><option value="low-stock">Stock bajo primero</option><option value="stock-asc">Menos unidades</option><option value="stock-desc">Más unidades</option><option value="difference">Mayor diferencia</option><option value="activity">Último movimiento reciente</option><option value="archived">Archivo más reciente</option></select></label>
         <label class="inventory-differences-label"><input id="inventory-differences-only" type="checkbox"> Solo con diferencias</label>
         <label class="inventory-differences-label"><input id="inventory-low-stock-only" type="checkbox"> Solo stock bajo</label>
+        <label class="inventory-differences-label" id="inventory-no-movements-label"><input id="inventory-no-movements-only" type="checkbox"> Sin movimientos <span id="inventory-no-movements-count">(0)</span></label>
         <label class="inventory-differences-label" id="archived-items-filter-label" hidden><input id="show-archived-items" type="checkbox"> Ver archivados <span id="archived-item-count">(0)</span></label>
         <button class="text-button inventory-clear-button" id="clear-inventory-filters" type="button" hidden>Limpiar filtros</button>
         <span id="inventory-result-count" class="inventory-result-count" aria-live="polite"></span>
@@ -64,14 +68,14 @@
 
     <section class="lower-grid">
       <div class="panel movement-panel">
-        <div class="panel-heading"><div><div class="eyebrow">02 / ESCRITURA</div><h2>Registrar movimiento</h2></div><span class="panel-icon">↗</span></div>
+        <div class="panel-heading"><div><div class="eyebrow">02 / ESCRITURA</div><h2 id="movement-heading" tabindex="-1">Registrar movimiento</h2></div><span class="panel-icon">↗</span></div>
         <form id="movement-form" class="form-grid">
           <label class="field field-wide">ARTÍCULO<select name="item_id" id="movement-item" required><option value="">Selecciona un artículo</option></select></label>
           <label class="field">TIPO<select name="type"><option value="RECEIPT">Entrada</option><option value="CONSUMPTION">Consumo</option></select></label>
           <label class="field">CANTIDAD<input name="quantity" type="number" min="1" max="9007199254740991" step="1" placeholder="0" required></label>
           <p class="form-preview field-wide" id="movement-preview" aria-live="polite" hidden></p>
           <label class="field field-wide">MOTIVO<input name="reason" maxlength="240" placeholder="Compra, uso, devolución…" required></label>
-          <button class="button button-green field-wide" type="submit">Guardar movimiento <span>→</span></button>
+          <div class="form-actions field-wide"><button class="button button-green" type="submit">Guardar movimiento <span>→</span></button><button class="button button-quiet" type="button" data-clear-form aria-label="Vaciar formulario de movimiento">Limpiar</button></div>
         </form>
       </div>
 
@@ -83,14 +87,14 @@
           <label class="field">STOCK REAL<input name="target_stock" type="number" min="0" max="9007199254740991" step="1" placeholder="0" required></label>
           <label class="field">MOTIVO<input name="reason" maxlength="240" placeholder="Recuento físico…" required></label>
           <p class="form-preview field-wide" id="correction-preview" aria-live="polite" hidden></p>
-          <button class="button button-outline field-wide" type="submit">Registrar ajuste <span>→</span></button>
+          <div class="form-actions field-wide"><button class="button button-outline" type="submit">Registrar ajuste <span>→</span></button><button class="button button-quiet" type="button" data-clear-form aria-label="Vaciar formulario de ajuste">Limpiar</button></div>
         </form>
       </div>
     </section>
 
-    <section class="section-heading history-heading"><div><div class="eyebrow">04 / HISTORIAL</div><h2 id="history-heading-title" tabindex="-1">Últimos movimientos</h2><p id="history-result-count" class="history-result-count" aria-live="polite"></p></div><div class="history-tools"><a class="button button-quiet" id="export-csv" href="/api/events/export.csv">Exportar CSV ↓</a><label class="filter-label">ARTÍCULO<select id="history-filter"><option value="">Todos</option></select></label><label class="filter-label">TIPO<select id="event-type-filter"><option value="">Todos</option><option value="RECEIPT">Entradas</option><option value="CONSUMPTION">Consumos</option><option value="ADJUSTMENT">Ajustes</option></select></label><label class="filter-label">DIRECCIÓN<select id="event-direction-filter"><option value="">Todas</option><option value="in">Aumenta stock</option><option value="out">Reduce stock</option></select></label><label class="filter-label">PERIODO UTC<select id="history-range"><option value="">Personalizado</option><option value="1">Hoy</option><option value="7">Últimos 7 días</option><option value="30">Últimos 30 días</option></select></label><label class="filter-label date-label">DESDE UTC<input id="history-from" type="date"></label><label class="filter-label date-label">HASTA UTC<input id="history-to" type="date"></label><label class="filter-label search-label">BUSCAR<input id="history-search" type="search" maxlength="120" placeholder="Código, artículo, motivo o UUID"></label><label class="filter-label">POR PÁGINA<select id="history-page-size"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label><button class="button button-quiet" id="clear-history-filters" type="button" hidden>Limpiar filtros</button></div></section>
+    <section class="section-heading history-heading"><div><div class="eyebrow">04 / HISTORIAL</div><h2 id="history-heading-title" tabindex="-1">Últimos movimientos</h2><p id="history-result-count" class="history-result-count" aria-live="polite"></p></div><div class="history-tools"><a class="button button-quiet" id="export-csv" href="/api/events/export.csv">Exportar CSV ↓</a><label class="filter-label">ARTÍCULO<select id="history-filter"><option value="">Todos</option></select></label><label class="filter-label">TIPO<select id="event-type-filter"><option value="">Todos</option><option value="RECEIPT">Entradas</option><option value="CONSUMPTION">Consumos</option><option value="ADJUSTMENT">Ajustes</option></select></label><label class="filter-label">DIRECCIÓN<select id="event-direction-filter"><option value="">Todas</option><option value="in">Aumenta stock</option><option value="out">Reduce stock</option></select></label><label class="filter-label">PERIODO UTC<select id="history-range"><option value="">Personalizado</option><option value="1">Hoy</option><option value="7">Últimos 7 días</option><option value="30">Últimos 30 días</option><option value="90">Últimos 90 días</option></select></label><label class="filter-label date-label">DESDE UTC<input id="history-from" type="date"></label><label class="filter-label date-label">HASTA UTC<input id="history-to" type="date"></label><label class="filter-label search-label">BUSCAR<input id="history-search" type="search" maxlength="120" placeholder="Código, artículo, motivo o UUID" aria-keyshortcuts="Escape"></label><label class="filter-label">POR PÁGINA<select id="history-page-size"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label><button class="button button-quiet" id="clear-history-filters" type="button" hidden>Limpiar filtros</button></div></section>
     <section class="history-list" id="history-list"><div class="empty">Todavía no hay movimientos.</div></section>
-    <div class="history-pagination"><button class="button button-quiet" id="history-latest" type="button" hidden>↑ Volver a los más recientes</button><button class="button button-quiet" id="history-more" hidden>Ver movimientos anteriores</button></div>
+    <div class="history-pagination"><button class="button button-quiet" id="history-latest" type="button" hidden>↑ Volver a los más recientes</button><button class="button button-quiet" id="history-more" type="button" hidden>Ver movimientos anteriores</button><span id="history-page-status" class="visually-hidden" role="status" aria-live="polite"></span></div>
 
     <footer><span>ALMACÉN DE MOVIMIENTOS <i>·</i> PROTOTIPO DE APRENDIZAJE</span><span>SQLite <i>·</i> event log append-only</span></footer>
   </main>
