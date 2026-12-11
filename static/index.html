@@ -74,7 +74,7 @@
           <label class="field">TIPO<select name="type"><option value="RECEIPT">Entrada</option><option value="CONSUMPTION">Consumo</option></select></label>
           <label class="field">CANTIDAD<input name="quantity" type="number" min="1" max="9007199254740991" step="1" placeholder="0" required></label>
           <p class="form-preview field-wide" id="movement-preview" aria-live="polite" hidden></p>
-          <label class="field field-wide">MOTIVO<input name="reason" maxlength="240" placeholder="Compra, uso, devolución…" required></label>
+          <label class="field field-wide">MOTIVO<input name="reason" maxlength="240" aria-describedby="movement-reason-count" placeholder="Compra, uso, devolución…" required><small class="character-count" id="movement-reason-count">0 / 240</small></label>
           <div class="form-actions field-wide"><button class="button button-green" type="submit">Guardar movimiento <span>→</span></button><button class="button button-quiet" type="button" data-clear-form aria-label="Vaciar formulario de movimiento">Limpiar</button></div>
         </form>
       </div>
@@ -85,7 +85,7 @@
         <form id="correction-form" class="form-grid correction-form">
           <label class="field field-wide">ARTÍCULO<select name="item_id" class="item-select" required><option value="">Selecciona un artículo</option></select></label>
           <label class="field">STOCK REAL<input name="target_stock" type="number" min="0" max="9007199254740991" step="1" placeholder="0" required></label>
-          <label class="field">MOTIVO<input name="reason" maxlength="240" placeholder="Recuento físico…" required></label>
+          <label class="field">MOTIVO<input name="reason" maxlength="240" aria-describedby="correction-reason-count" placeholder="Recuento físico…" required><small class="character-count" id="correction-reason-count">0 / 240</small></label>
           <p class="form-preview field-wide" id="correction-preview" aria-live="polite" hidden></p>
           <div class="form-actions field-wide"><button class="button button-outline" type="submit">Registrar ajuste <span>→</span></button><button class="button button-quiet" type="button" data-clear-form aria-label="Vaciar formulario de ajuste">Limpiar</button></div>
         </form>
@@ -102,9 +102,9 @@
     <form id="item-form" method="dialog" class="dialog-card">
       <button class="dialog-close" type="button" aria-label="Cerrar">×</button>
       <div class="eyebrow" id="item-dialog-eyebrow">NUEVO REGISTRO</div><h2 id="item-dialog-title">Añadir artículo</h2>
-      <label class="field">CÓDIGO<input name="sku" maxlength="40" placeholder="p. ej. CAFE-01" required></label>
-      <label class="field">NOMBRE<input name="name" maxlength="120" placeholder="p. ej. Café en grano" required></label>
-      <label class="field" id="item-location-field">UBICACIÓN<input name="location" maxlength="80" placeholder="p. ej. A-01"></label>
+      <label class="field">CÓDIGO<input name="sku" maxlength="40" aria-describedby="item-sku-count" placeholder="p. ej. CAFE-01" required><small class="character-count" id="item-sku-count">0 / 40</small></label>
+      <label class="field">NOMBRE<input name="name" maxlength="120" aria-describedby="item-name-count" placeholder="p. ej. Café en grano" required><small class="character-count" id="item-name-count">0 / 120</small></label>
+      <label class="field" id="item-location-field">UBICACIÓN<input name="location" maxlength="80" aria-describedby="item-location-count" placeholder="p. ej. A-01"><small class="character-count" id="item-location-count">0 / 80</small></label>
       <label class="field" id="item-minimum-field">STOCK MÍNIMO<input name="minimum_stock" type="number" min="0" max="9007199254740991" step="1" value="0" required></label>
       <div class="dialog-actions"><button class="button button-quiet" type="button" id="cancel-item">Cancelar</button><button class="button button-dark" id="save-item" type="submit">Crear artículo</button></div>
     </form>

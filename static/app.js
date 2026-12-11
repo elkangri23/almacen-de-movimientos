@@ -63,9 +63,18 @@ function updateRefreshButtonState() {
   button.setAttribute("aria-busy", String(isBusy));
 }
 
+function updateInventoryBusyState() {
+  if (pendingInventoryUpdates > 0 || pendingDataRefreshes > 0) {
+    inventoryBody.setAttribute("aria-busy", "true");
+  } else {
+    inventoryBody.removeAttribute("aria-busy");
+  }
+}
+
 function trackInventoryUpdate(starting) {
   pendingInventoryUpdates = Math.max(0, pendingInventoryUpdates + (starting ? 1 : -1));
   updateRefreshButtonState();
+  updateInventoryBusyState();
 }
 
 function datesForHistoryRange(days) {
@@ -140,8 +149,15 @@ async function api(path, options = {}) {
     ...options,
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
   });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "No se pudo completar la operación");
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error(response.ok
+      ? "El servidor devolvió una respuesta no válida"
+      : `El servidor respondió con HTTP ${response.status}`);
+  }
+  if (!response.ok) throw new Error(data.error || `El servidor respondió con HTTP ${response.status}`);
   return data;
 }
 
@@ -153,6 +169,27 @@ function escapeHtml(value) {
 
 function normalizeText(value) {
   return String(value).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es");
+}
+
+function formatInteger(value) {
+  return value.toLocaleString("es-ES");
+}
+
+function formatStockDifference(item, eventStock) {
+  const difference = item.crud_stock - eventStock;
+  return `Diferencia CRUD − eventos: ${difference > 0 ? "+" : ""}${formatInteger(difference)} uds.`;
+}
+
+function updateCharacterCounts() {
+  for (const [input, counter] of [
+    [$("#movement-form").elements.reason, $("#movement-reason-count")],
+    [$("#correction-form").elements.reason, $("#correction-reason-count")],
+    [$("#item-form").elements.sku, $("#item-sku-count")],
+    [$("#item-form").elements.name, $("#item-name-count")],
+    [$("#item-form").elements.location, $("#item-location-count")],
+  ]) {
+    counter.textContent = `${input.value.length} / ${input.maxLength}`;
+  }
 }
 
 function showToast(message, isError = false) {
@@ -197,8 +234,9 @@ async function copyToClipboard(value) {
 }
 
 function optionsMarkup(selected = "", availableItems = items) {
-  return `<option value="">Selecciona un artículo</option>${availableItems.map((item) =>
-    `<option value="${item.id}" ${String(item.id) === String(selected) ? "selected" : ""}>${escapeHtml(item.sku)} · ${escapeHtml(item.name)} · ${item.event_stock} uds.</option>`
+  const prompt = availableItems.length ? "Selecciona un artículo" : "No hay artículos activos";
+  return `<option value="">${prompt}</option>${availableItems.map((item) =>
+    `<option value="${item.id}" ${String(item.id) === String(selected) ? "selected" : ""}>${escapeHtml(item.sku)} · ${escapeHtml(item.name)}${item.location ? ` · ${escapeHtml(item.location)}` : ""} · Eventos ${formatInteger(item.event_stock)} / CRUD ${formatInteger(item.crud_stock)} uds.${item.minimum_stock > 0 && item.event_stock < item.minimum_stock ? " · bajo mínimo" : ""}</option>`
   ).join("")}`;
 }
 
@@ -230,7 +268,7 @@ function updateMovementPreview() {
   }
   if (!rawQuantity) {
     const minimum = item.minimum_stock > 0 ? ` · mínimo: ${item.minimum_stock} uds` : "";
-    setStockPreview(preview, `Stock actual de eventos: ${item.event_stock} uds.${minimum}`);
+    setStockPreview(preview, `Stock actual de eventos: ${formatInteger(item.event_stock)} uds. · CRUD: ${formatInteger(item.crud_stock)} uds.${minimum} · ${formatStockDifference(item, item.event_stock)}`);
     return;
   }
   const quantity = Number(rawQuantity);
@@ -242,21 +280,21 @@ function updateMovementPreview() {
   const delta = isConsumption ? -quantity : quantity;
   const resultingStock = item.event_stock + delta;
   if (resultingStock < 0) {
-    setStockPreview(preview, `Stock insuficiente: hay ${item.event_stock} uds. y el consumo dejaría un saldo negativo.`, true);
+    setStockPreview(preview, `Stock insuficiente: hay ${formatInteger(item.event_stock)} uds. y el consumo dejaría un saldo negativo.`, true);
   } else if (resultingStock > Number.MAX_SAFE_INTEGER) {
-    setStockPreview(preview, `El saldo superaría el máximo de ${Number.MAX_SAFE_INTEGER} uds.`, true);
+    setStockPreview(preview, `El saldo superaría el máximo de ${formatInteger(Number.MAX_SAFE_INTEGER)} uds.`, true);
   } else if (item.minimum_stock > 0 && resultingStock < item.minimum_stock) {
     const operation = isConsumption ? "consumo" : "entrada";
     setStockPreview(
       preview,
-      `Atención: la ${operation} dejará ${item.minimum_stock - resultingStock} uds. por debajo del mínimo (${item.minimum_stock}). Saldo resultante: ${resultingStock} uds.`,
+      `Atención: la ${operation} dejará ${formatInteger(item.minimum_stock - resultingStock)} uds. por debajo del mínimo (${formatInteger(item.minimum_stock)}). Saldo resultante: ${formatInteger(resultingStock)} uds. · ${formatStockDifference(item, resultingStock)}`,
       false,
       true,
       true,
     );
   } else {
     const operation = isConsumption ? "consumo" : "entrada";
-    setStockPreview(preview, `Saldo tras la ${operation}: ${resultingStock} uds. (${delta > 0 ? "+" : ""}${delta})`);
+    setStockPreview(preview, `Saldo tras la ${operation}: ${formatInteger(resultingStock)} uds. (${delta > 0 ? "+" : ""}${formatInteger(delta)}) · ${formatStockDifference(item, resultingStock)}`);
   }
 }
 
@@ -271,7 +309,7 @@ function updateCorrectionPreview() {
   }
   if (!rawTarget) {
     const minimum = item.minimum_stock > 0 ? ` · mínimo: ${item.minimum_stock} uds` : "";
-    setStockPreview(preview, `Stock actual de eventos: ${item.event_stock} uds.${minimum}. Introduce el recuento físico para calcular el ajuste.`);
+    setStockPreview(preview, `Stock actual de eventos: ${formatInteger(item.event_stock)} uds. · CRUD: ${formatInteger(item.crud_stock)} uds.${minimum}. ${formatStockDifference(item, item.event_stock)} Introduce el recuento físico para calcular el ajuste.`);
     return;
   }
   const target = Number(rawTarget);
@@ -281,17 +319,17 @@ function updateCorrectionPreview() {
   }
   const delta = target - item.event_stock;
   if (delta === 0) {
-    setStockPreview(preview, `El stock ya coincide: ${target} uds. No se creará ningún evento.`, false, false);
+    setStockPreview(preview, `El stock ya coincide: ${formatInteger(target)} uds. No se creará ningún evento. ${formatStockDifference(item, target)}`, false, false);
   } else if (item.minimum_stock > 0 && target < item.minimum_stock) {
     setStockPreview(
       preview,
-      `Atención: el ajuste dejará ${item.minimum_stock - target} uds. por debajo del mínimo (${item.minimum_stock}). Saldo resultante: ${target} uds.`,
+      `Atención: el ajuste dejará ${formatInteger(item.minimum_stock - target)} uds. por debajo del mínimo (${formatInteger(item.minimum_stock)}). Saldo resultante: ${formatInteger(target)} uds. · ${formatStockDifference(item, target)}`,
       false,
       true,
       true,
     );
   } else {
-    setStockPreview(preview, `Se registrará un ajuste de ${delta > 0 ? "+" : ""}${delta} uds.; saldo resultante: ${target} uds.`);
+    setStockPreview(preview, `Se registrará un ajuste de ${delta > 0 ? "+" : ""}${formatInteger(delta)} uds.; saldo resultante: ${formatInteger(target)} uds. · ${formatStockDifference(item, target)}`);
   }
 }
 
@@ -370,7 +408,7 @@ function renderItems() {
   const filter = $("#history-filter");
   const previous = filter.value;
   filter.innerHTML = `<option value="">Todos los artículos</option>${items.map((item) =>
-    `<option value="${item.id}">${escapeHtml(item.name)} · ${escapeHtml(item.sku)}${item.archived_at ? " · archivado" : ""}</option>`
+    `<option value="${item.id}">${escapeHtml(item.name)} · ${escapeHtml(item.sku)}${item.location ? ` · ${escapeHtml(item.location)}` : ""}${item.archived_at ? " · archivado" : ""}</option>`
   ).join("")}`;
   filter.value = previous;
   updateExportLink();
@@ -447,8 +485,8 @@ function renderItems() {
     const lowStock = item.minimum_stock > 0 && item.event_stock < item.minimum_stock;
     const stockShortage = lowStock ? item.minimum_stock - item.event_stock : 0;
     const stockThreshold = lowStock
-      ? `Faltan ${stockShortage} uds. para el mínimo de ${item.minimum_stock}`
-      : item.minimum_stock > 0 ? `Mínimo ${item.minimum_stock} uds.` : "Sin mínimo configurado";
+      ? `Faltan ${formatInteger(stockShortage)} uds. para el mínimo de ${formatInteger(item.minimum_stock)}`
+      : item.minimum_stock > 0 ? `Mínimo ${formatInteger(item.minimum_stock)} uds.` : "Sin mínimo configurado";
     const lastMovement = item.last_event_at
       ? `Último movimiento: ${new Date(item.last_event_at).toLocaleString("es-ES", { dateStyle: "medium", timeStyle: "medium", timeZone: "UTC" })} UTC`
       : "Sin movimientos registrados";
@@ -460,24 +498,24 @@ function renderItems() {
       ? escapeHtml(item.location || "Sin ubicación")
       : `<div class="crud-control"><input data-item-location="${item.id}" type="text" maxlength="80" value="${escapeHtml(item.location || "")}" aria-label="Ubicación de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape" placeholder="Sin ubicación"></div>`;
     const crudCell = archived
-      ? item.crud_stock
+      ? formatInteger(item.crud_stock)
       : `<div class="crud-control"><input data-crud-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.crud_stock}" aria-label="Stock CRUD de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape"></div>`;
     const minimumCell = archived
-      ? item.minimum_stock
+      ? formatInteger(item.minimum_stock)
       : `<div class="crud-control"><input data-minimum-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.minimum_stock}" aria-label="Stock mínimo de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape"></div>`;
     const stockDescriptionId = `stock-description-${item.id}`;
     const historyAction = `<button class="history-action" data-history-item="${item.id}" type="button" aria-label="Ver historial de ${escapeHtml(item.name)}">Historial</button>`;
     const actions = archived
       ? `${historyAction}<button class="archive-action" data-toggle-archive="${item.id}" data-archived="false" aria-label="Restaurar artículo ${escapeHtml(item.name)}" type="button">Restaurar</button>`
-      : `${historyAction}${lowStock ? `<button class="restock-action" data-replenish="${item.id}" title="Preparar entrada de ${stockShortage} unidades" aria-label="Reponer ${stockShortage} unidades de ${escapeHtml(item.name)}" type="button">＋ Reponer ${stockShortage}</button>` : ""}<button class="row-action" data-move-item="${item.id}" title="Registrar movimiento" aria-label="Registrar movimiento para ${escapeHtml(item.name)}" type="button">±</button><button class="edit-item-action" data-edit-item="${item.id}" aria-label="Editar ${escapeHtml(item.name)}" type="button">Editar</button><button class="row-action" data-correct="${item.id}" title="Ajustar stock" aria-label="Ajustar stock de ${escapeHtml(item.name)}">↗</button><button class="archive-action" data-toggle-archive="${item.id}" data-archived="true" aria-label="Archivar artículo ${escapeHtml(item.name)}" type="button">Archivar</button>`;
+      : `${historyAction}${lowStock ? `<button class="restock-action" data-replenish="${item.id}" title="Preparar entrada de ${formatInteger(stockShortage)} unidades" aria-label="Reponer ${formatInteger(stockShortage)} unidades de ${escapeHtml(item.name)}" type="button">＋ Reponer ${formatInteger(stockShortage)}</button>` : ""}<button class="row-action" data-move-item="${item.id}" title="Registrar movimiento" aria-label="Registrar movimiento para ${escapeHtml(item.name)}" type="button">±</button><button class="edit-item-action" data-edit-item="${item.id}" aria-label="Editar ${escapeHtml(item.name)}" type="button">Editar</button><button class="row-action" data-correct="${item.id}" title="Ajustar stock" aria-label="Ajustar stock de ${escapeHtml(item.name)}">↗</button><button class="archive-action" data-toggle-archive="${item.id}" data-archived="true" aria-label="Archivar artículo ${escapeHtml(item.name)}" type="button">Archivar</button>`;
     return `<tr class="${archived ? "archived-item-row" : ""}">
       <td class="name-cell"><span class="item-avatar">${escapeHtml(item.name.trim().charAt(0).toUpperCase())}</span><strong>${escapeHtml(item.name)}</strong>${archived ? `<small class="archived-label" title="Archivado el ${escapeHtml(archivedDateTime)} UTC">Archivado · ${escapeHtml(archivedDateLabel)}</small>` : ""}</td>
       <td><button class="sku-copy-button" type="button" data-copy-sku="${escapeHtml(item.sku)}" aria-label="Copiar código SKU ${escapeHtml(item.sku)}">${escapeHtml(item.sku)}</button></td>
       <td>${locationCell}</td>
       <td>${crudCell}</td>
-      <td><span class="stock-pill ${lowStock ? "stock-low" : ""}" title="${escapeHtml(stockTitle)}">${item.event_stock}<small> uds.</small></span><small class="last-event-date" aria-hidden="true">${escapeHtml(lastMovementDateLabel)}</small><span class="visually-hidden" id="${stockDescriptionId}">${escapeHtml(stockTitle)}</span></td>
+      <td><span class="stock-pill ${lowStock ? "stock-low" : ""}" title="${escapeHtml(stockTitle)}">${formatInteger(item.event_stock)}<small> uds.</small></span><small class="last-event-date" aria-hidden="true">${escapeHtml(lastMovementDateLabel)}</small><span class="visually-hidden" id="${stockDescriptionId}">${escapeHtml(stockTitle)}</span></td>
       <td>${minimumCell}</td>
-      <td><span class="difference-pill ${item.crud_stock === item.event_stock ? "same" : item.crud_stock > item.event_stock ? "positive" : "negative"}" title="CRUD menos eventos">${item.crud_stock > item.event_stock ? "+" : ""}${item.crud_stock - item.event_stock}</span></td>
+      <td><span class="difference-pill ${item.crud_stock === item.event_stock ? "same" : item.crud_stock > item.event_stock ? "positive" : "negative"}" title="CRUD menos eventos">${item.crud_stock > item.event_stock ? "+" : ""}${formatInteger(item.crud_stock - item.event_stock)}</span></td>
       <td><span class="version">v${item.version}</span></td>
       <td class="inventory-row-actions">${actions}</td>
     </tr>`;
@@ -650,7 +688,7 @@ function setDataRefreshStatus(error = null) {
 async function refresh() {
   const requestId = ++dataRefreshRequestId;
   pendingDataRefreshes += 1;
-  inventoryBody.setAttribute("aria-busy", "true");
+  updateInventoryBusyState();
   $("#data-refresh-status").textContent = "Actualizando…";
   $("#data-refresh-status").classList.remove("refresh-error");
   try {
@@ -661,7 +699,7 @@ async function refresh() {
     throw error;
   } finally {
     pendingDataRefreshes = Math.max(0, pendingDataRefreshes - 1);
-    if (!pendingDataRefreshes) inventoryBody.removeAttribute("aria-busy");
+    updateInventoryBusyState();
   }
 }
 
@@ -720,6 +758,7 @@ async function submitForm(form, pathFor, bodyFor, successMessage) {
   form.setAttribute("aria-busy", "true");
   button.disabled = true;
   lockedControls.forEach((control) => { control.disabled = true; });
+  let focusMovementQuantityAfterUnlock = false;
   try {
     const body = bodyFor(formData);
     if (form === $("#movement-form") || form === $("#correction-form")) {
@@ -736,6 +775,7 @@ async function submitForm(form, pathFor, bodyFor, successMessage) {
     form.reset();
     delete form.dataset.eventId;
     delete form.dataset.itemId;
+    updateCharacterCounts();
     if (form === $("#movement-form")) updateMovementPreview();
     if (form === $("#correction-form")) updateCorrectionPreview();
     if (form === $("#item-form")) $("#item-dialog").close();
@@ -746,13 +786,23 @@ async function submitForm(form, pathFor, bodyFor, successMessage) {
       showToast("Se guardó, pero no se pudo actualizar la vista. Recarga la página.", true);
     }
   } catch (error) {
-    showToast(error.message, true);
-    if (error.message.includes("stock cambió")) await refresh().catch(() => {});
+    if (form === $("#movement-form") && error.message.includes("stock cambió")) {
+      try {
+        await refresh();
+        focusMovementQuantityAfterUnlock = true;
+        showToast("Stock actualizado. Revisa el saldo previsto y vuelve a guardar.");
+      } catch {
+        showToast(error.message, true);
+      }
+    } else {
+      showToast(error.message, true);
+    }
   } finally {
     delete form.dataset.saving;
     form.removeAttribute("aria-busy");
     lockedControls.forEach((control, index) => { control.disabled = previousDisabledState[index]; });
     button.disabled = form.dataset.previewInvalid === "true";
+    if (focusMovementQuantityAfterUnlock) form.elements.quantity.focus();
   }
 }
 
@@ -775,15 +825,18 @@ $("#correction-form").addEventListener("submit", (event) => {
 for (const form of [$("#movement-form"), $("#correction-form")]) {
   form.addEventListener("input", () => {
     delete form.dataset.eventId;
+    if (form.elements.reason) updateCharacterCounts();
     if (form === $("#movement-form")) updateMovementPreview();
     else updateCorrectionPreview();
   });
   form.addEventListener("change", () => {
     delete form.dataset.eventId;
+    if (form.elements.reason) updateCharacterCounts();
     if (form === $("#movement-form")) updateMovementPreview();
     else updateCorrectionPreview();
   });
 }
+$("#item-form").addEventListener("input", updateCharacterCounts);
 
 document.querySelectorAll("[data-clear-form]").forEach((button) => {
   button.addEventListener("click", () => {
@@ -791,6 +844,7 @@ document.querySelectorAll("[data-clear-form]").forEach((button) => {
     if (!form || form.dataset.saving) return;
     form.reset();
     delete form.dataset.eventId;
+    updateCharacterCounts();
     if (form === $("#movement-form")) updateMovementPreview();
     else updateCorrectionPreview();
     form.elements.item_id.focus();
@@ -999,6 +1053,7 @@ inventoryBody.addEventListener("change", async (event) => {
       showToast(error.message, true);
       await refresh().catch(() => {});
     } finally {
+      if (locationInput.isConnected) locationInput.disabled = false;
       trackInventoryUpdate(false);
     }
     return;
@@ -1023,6 +1078,7 @@ inventoryBody.addEventListener("change", async (event) => {
       showToast(error.message, true);
       await refresh().catch(() => {});
     } finally {
+      if (minimumInput.isConnected) minimumInput.disabled = false;
       trackInventoryUpdate(false);
     }
     return;
@@ -1051,6 +1107,7 @@ inventoryBody.addEventListener("change", async (event) => {
     showToast(error.message, true);
     await refresh().catch(() => {});
   } finally {
+    if (input.isConnected) input.disabled = false;
     trackInventoryUpdate(false);
   }
 });
@@ -1091,6 +1148,7 @@ inventoryBody.addEventListener("click", async (event) => {
     form.dataset.itemId = String(item.id);
     form.elements.sku.value = item.sku;
     form.elements.name.value = item.name;
+    updateCharacterCounts();
     form.elements.location.disabled = true;
     form.elements.minimum_stock.disabled = true;
     $("#item-location-field").hidden = true;
@@ -1111,6 +1169,7 @@ inventoryBody.addEventListener("click", async (event) => {
       `¿Archivar «${item.name}»?\n\nStock de eventos: ${item.event_stock} uds. · stock CRUD: ${item.crud_stock} uds.\n\nDejará de aceptar movimientos, pero conservará su historial y podrás restaurarlo después.`,
     )) return;
     archiveButton.disabled = true;
+    archiveButton.setAttribute("aria-busy", "true");
     try {
       await api(`/api/items/${archiveButton.dataset.toggleArchive}/archive`, {
         method: "PATCH",
@@ -1122,6 +1181,11 @@ inventoryBody.addEventListener("click", async (event) => {
     } catch (error) {
       showToast(error.message, true);
       await refresh().catch(() => {});
+    } finally {
+      if (archiveButton.isConnected) {
+        archiveButton.disabled = false;
+        archiveButton.removeAttribute("aria-busy");
+      }
     }
     return;
   }
@@ -1136,7 +1200,6 @@ inventoryBody.addEventListener("click", async (event) => {
     }
     delete form.dataset.eventId;
     form.elements.item_id.value = String(item.id);
-    form.elements.type.value = "RECEIPT";
     updateMovementPreview();
     scrollToElement(form, "center");
     form.elements.quantity.focus();
@@ -1156,6 +1219,7 @@ inventoryBody.addEventListener("click", async (event) => {
     form.elements.type.value = "RECEIPT";
     form.elements.quantity.value = String(item.minimum_stock - item.event_stock);
     form.elements.reason.value = "Reposición hasta el stock mínimo";
+    updateCharacterCounts();
     updateMovementPreview();
     scrollToElement(form, "center");
     form.elements.quantity.focus();
@@ -1352,12 +1416,16 @@ $("#history-latest").addEventListener("click", async (event) => {
 $("#rebuild-button").addEventListener("click", async () => {
   const button = $("#rebuild-button");
   button.disabled = true;
+  button.setAttribute("aria-busy", "true");
   try {
     await api("/api/projection/rebuild", { method: "POST", body: "{}" });
     await refresh();
     showToast("Proyección reconstruida desde el historial");
   } catch (error) { showToast(error.message, true); }
-  finally { button.disabled = false; }
+  finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
 });
 $("#projection-repair").addEventListener("click", () => $("#rebuild-button").click());
 
@@ -1378,6 +1446,7 @@ $("#refresh-data-button").addEventListener("click", async (event) => {
 $("#new-item-button").addEventListener("click", () => {
   const form = $("#item-form");
   form.reset();
+  updateCharacterCounts();
   delete form.dataset.itemId;
   form.elements.location.disabled = false;
   form.elements.minimum_stock.disabled = false;
@@ -1392,6 +1461,7 @@ $("#new-item-button").addEventListener("click", () => {
 $("#demo-seed").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   button.disabled = true;
+  button.setAttribute("aria-busy", "true");
   try {
     await api("/api/demo/seed", { method: "POST", body: "{}" });
     await refresh();
@@ -1399,7 +1469,10 @@ $("#demo-seed").addEventListener("click", async (event) => {
   } catch (error) {
     showToast(error.message, true);
     await refresh().catch(() => {});
-  } finally { button.disabled = false; }
+  } finally {
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
 });
 $(".dialog-close").addEventListener("click", requestItemDialogClose);
 $("#cancel-item").addEventListener("click", requestItemDialogClose);
@@ -1407,4 +1480,5 @@ document.querySelectorAll("[data-close-event-dialog]").forEach((button) => {
   button.addEventListener("click", () => $("#event-dialog").close());
 });
 restoreInventoryView();
+updateCharacterCounts();
 refresh().catch((error) => { inventoryBody.innerHTML = `<tr><td colspan="9" class="empty">${escapeHtml(error.message)}</td></tr>`; });

@@ -34,6 +34,12 @@ El resumen compara el total de unidades activas según eventos y CRUD, muestra c
 
 El filtro **Sin movimientos** muestra cuántos artículos de la vista actual nunca han tenido eventos, permite localizarlos y se combina con búsqueda, diferencias, stock bajo o archivados. También se aplica al CSV de comparación.
 
+Los selectores de movimiento y ajuste muestran código, nombre, ubicación si existe y stocks de eventos y CRUD; marcan los artículos que están por debajo del mínimo.
+
+Las vistas previas de movimientos y ajustes muestran la diferencia prevista entre CRUD y eventos; estas operaciones registran cambios en el historial sin modificar el stock CRUD.
+
+La tabla agrupa los miles en stocks y diferencias para facilitar la lectura; los campos editables conservan valores numéricos directos.
+
 La tarjeta **Diferencias** muestra el total de unidades por conciliar, sumando la magnitud de cada diferencia entre CRUD y eventos. La celda **Eventos** muestra la fecha del último movimiento; su ayuda y texto accesible incluyen la hora UTC completa o indican que aún no hay movimientos. La exportación **Comparación CSV** incluye `tiene_movimientos`, `ultimo_movimiento_utc` y `unidades_por_reponer`; esta última se calcula hasta el stock mínimo y vale `0` si no hay mínimo, ya se alcanzó o el artículo está archivado. Las exportaciones de datos incluyen la fecha y hora UTC en el nombre del archivo para distinguir las descargas sucesivas; **Plantilla CSV** conserva un nombre fijo.
 
 Cuando hay artículos bajo el mínimo, **Lista de reposición CSV** muestra cuántos artículos y unidades incluirá y descarga todos los artículos activos bajo su mínimo, independientemente de los filtros del catálogo. Los ordena por déficit descendente e incluye `item_id` estable, ubicación y unidades por reponer. La casilla **Ver archivados** indica cuántos artículos hay y aparece después de archivar el primero.
@@ -54,13 +60,15 @@ Si hay artículos activos pero el historial está vacío, el botón **Registrar 
 
 Los formularios de movimiento y ajuste tienen un botón **Limpiar** para descartar el borrador y seleccionar otro artículo. Mientras se guarda una operación, los controles se bloquean para proteger los datos enviados.
 
+Los motivos de movimientos y ajustes, y los campos de código, nombre y ubicación, muestran cuántos caracteres se han usado de su límite.
+
 Al cerrar el diálogo de artículo con cambios sin guardar, se pide confirmación; mientras se guarda, el diálogo no se cierra.
 
 En ubicación, stock CRUD y stock mínimo, pulsa **Escape** antes de salir del campo para descartar la edición y volver al último valor guardado.
 
 Pulsa el código SKU en la tabla para copiarlo al portapapeles.
 
-El consumo o ajuste que deje el stock de eventos por debajo de cero se rechaza. La vista previa avisa si un movimiento o ajuste deja el saldo bajo el mínimo, pero permite guardarlo. La interfaz envía la versión que vio al registrar una entrada o consumo; si otra operación cambió el stock, pide actualizar antes de reintentar. Cada envío mantiene una clave UUID mientras se reintenta, de modo que repetir la misma operación no duplica el evento. Reutilizar la clave con otros datos da un conflicto.
+El consumo o ajuste que deje el stock de eventos por debajo de cero se rechaza. La vista previa avisa si un movimiento o ajuste deja el saldo bajo el mínimo, pero permite guardarlo. La interfaz envía la versión que vio al registrar una entrada o consumo; si otra operación cambió el stock, actualiza automáticamente y pide revisar el saldo previsto antes de reintentar. Cada envío mantiene una clave UUID mientras se reintenta, de modo que repetir la misma operación no duplica el evento. Reutilizar la clave con otros datos da un conflicto.
 
 Las cantidades de stock usan enteros seguros de JavaScript: de `0` a `9007199254740991`. Los movimientos admiten cantidades firmadas dentro de ese rango y no pueden superar el máximo acumulado.
 
