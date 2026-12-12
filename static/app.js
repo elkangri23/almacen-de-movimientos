@@ -86,7 +86,7 @@ function restoreSharedInventoryView() {
 function shareInventoryView() {
   const url = new URL(window.location.href);
   for (const key of [...url.searchParams.keys()]) {
-    if (key.startsWith("inv_")) url.searchParams.delete(key);
+    if (key.startsWith("inv_") || key.startsWith("hist_") || key === "event_detail") url.searchParams.delete(key);
   }
   const values = {
     inv_q: $("#inventory-search").value.trim(),
@@ -104,6 +104,7 @@ function shareInventoryView() {
   for (const [key, value] of Object.entries(values)) {
     url.searchParams.set(key, String(value));
   }
+  url.hash = "inventory-heading";
   return url.href;
 }
 
@@ -245,6 +246,66 @@ function restoreHistoryView() {
     }
     syncHistoryDateBounds();
   } catch { /* El historial funciona también si el almacenamiento local está bloqueado. */ }
+}
+
+function restoreSharedHistoryView() {
+  const params = new URLSearchParams(window.location.search);
+  if (![...params.keys()].some((key) => key.startsWith("hist_"))) return;
+  if (params.has("hist_item")) {
+    const itemId = params.get("hist_item");
+    $("#history-filter").value = items.some((item) => String(item.id) === itemId) ? itemId : "";
+  }
+  if (["", "RECEIPT", "CONSUMPTION", "ADJUSTMENT"].includes(params.get("hist_type"))) {
+    $("#event-type-filter").value = params.get("hist_type");
+  }
+  if (["", "in", "out"].includes(params.get("hist_direction"))) {
+    $("#event-direction-filter").value = params.get("hist_direction");
+  }
+  if (["25", "50", "100"].includes(params.get("hist_page_size"))) {
+    $("#history-page-size").value = params.get("hist_page_size");
+  }
+  if (params.has("hist_q")) $("#history-search").value = params.get("hist_q").slice(0, 120);
+  if (params.has("hist_from")) {
+    const date = params.get("hist_from");
+    $("#history-from").value = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : "";
+  }
+  if (params.has("hist_to")) {
+    const date = params.get("hist_to");
+    $("#history-to").value = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : "";
+  }
+  if (["", "1", "7", "30", "90"].includes(params.get("hist_range"))) {
+    $("#history-range").value = params.get("hist_range");
+    if (params.get("hist_range")) {
+      const { from, to } = datesForHistoryRange(Number(params.get("hist_range")));
+      $("#history-from").value = from;
+      $("#history-to").value = to;
+    }
+  }
+  if ($("#history-from").value && $("#history-to").value && $("#history-from").value > $("#history-to").value) {
+    $("#history-from").value = "";
+    $("#history-to").value = "";
+  }
+  syncHistoryDateBounds();
+}
+
+function shareHistoryView() {
+  const url = new URL(window.location.href);
+  for (const key of [...url.searchParams.keys()]) {
+    if (key.startsWith("hist_") || key.startsWith("inv_") || key === "event_detail") url.searchParams.delete(key);
+  }
+  const values = {
+    hist_item: $("#history-filter").value,
+    hist_type: $("#event-type-filter").value,
+    hist_direction: $("#event-direction-filter").value,
+    hist_page_size: $("#history-page-size").value,
+    hist_q: $("#history-search").value.trim(),
+    hist_from: $("#history-from").value,
+    hist_to: $("#history-to").value,
+    hist_range: $("#history-range").value,
+  };
+  for (const [key, value] of Object.entries(values)) url.searchParams.set(key, value);
+  url.hash = "history-heading-title";
+  return url.href;
 }
 
 function saveHistoryView() {
@@ -1111,17 +1172,28 @@ function eventLabel(event) {
   return { label: "Ajuste", sign: event.quantity > 0 ? "+" : "−", kind: "adjustment" };
 }
 
+function eventDetailUrl(eventId) {
+  const url = new URL(window.location.href);
+  for (const key of [...url.searchParams.keys()]) {
+    if (key.startsWith("inv_") || key.startsWith("hist_") || key === "event_detail") url.searchParams.delete(key);
+  }
+  url.searchParams.set("event_detail", eventId);
+  url.hash = "history-heading-title";
+  return url.href;
+}
+
 function renderEvent(event) {
   const meta = eventLabel(event);
   const date = new Date(event.occurred_at).toLocaleString("es-ES", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
   return `<article class="event-row">
     <span class="event-symbol ${meta.kind}">${meta.sign}</span>
-    <div class="event-main"><strong>${meta.label} <span>${escapeHtml(event.item_name)}</span> <span class="event-version" title="Versión del artículo / formato del evento">v${event.version} · f${event.schema_version}</span></strong><small>${escapeHtml(event.sku)}${event.location ? ` · ${escapeHtml(event.location)}` : ""} · ${escapeHtml(event.reason)}</small><small class="event-balance">Saldo: ${event.stock_before} → ${event.stock_after} uds.</small><small class="event-id-row">UUID ${escapeHtml(event.event_id.slice(0, 8))}… <button class="event-id-copy" type="button" data-copy-event-id="${escapeHtml(event.event_id)}" aria-label="Copiar UUID del evento">Copiar</button><button class="event-details-link" type="button" data-event-details="${escapeHtml(event.event_id)}">Ver detalle</button></small></div>
+    <div class="event-main"><strong>${meta.label} <span>${escapeHtml(event.item_name)}</span> <span class="event-version" title="Versión del artículo / formato del evento">v${event.version} · f${event.schema_version}</span></strong><small>${escapeHtml(event.sku)}${event.location ? ` · ${escapeHtml(event.location)}` : ""} · ${escapeHtml(event.reason)}</small><small class="event-balance">Saldo: ${event.stock_before} → ${event.stock_after} uds.</small><small class="event-id-row">UUID ${escapeHtml(event.event_id.slice(0, 8))}… <button class="event-id-copy" type="button" data-copy-event-id="${escapeHtml(event.event_id)}" aria-label="Copiar UUID del evento">Copiar</button><button class="event-id-copy" type="button" data-copy-event-link="${escapeHtml(event.event_id)}" aria-label="Copiar enlace directo al movimiento">Enlace</button><button class="event-details-link" type="button" data-event-details="${escapeHtml(event.event_id)}">Ver detalle</button></small></div>
     <time datetime="${escapeHtml(event.occurred_at)}" title="Fecha y hora en UTC">${date} UTC</time><strong class="event-quantity ${meta.kind}">${meta.sign}${Math.abs(event.quantity)} <small>uds.</small></strong>
   </article>`;
 }
 
 let eventDetailRequestId = 0;
+let eventDetailLinkHandled = false;
 async function openEventDetails(eventId) {
   const dialog = $("#event-dialog");
   const requestId = ++eventDetailRequestId;
@@ -1336,10 +1408,18 @@ async function refreshData(requestId) {
   updateCorrectionPreview();
   if (!historyViewRestored) {
     restoreHistoryView();
+    restoreSharedHistoryView();
     historyViewRestored = true;
     updateExportLink();
   }
   await loadHistory();
+  if (!eventDetailLinkHandled) {
+    eventDetailLinkHandled = true;
+    const eventId = new URLSearchParams(window.location.search).get("event_detail");
+    if (eventId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(eventId)) {
+      await openEventDetails(eventId);
+    }
+  }
 }
 
 async function submitForm(form, pathFor, bodyFor, successMessage) {
@@ -2485,6 +2565,12 @@ historyList.addEventListener("click", (event) => {
       .then((copied) => showToast(copied ? "UUID copiado" : "No se pudo copiar el UUID", !copied));
     return;
   }
+  const copyLinkButton = event.target.closest("[data-copy-event-link]");
+  if (copyLinkButton) {
+    copyToClipboard(eventDetailUrl(copyLinkButton.dataset.copyEventLink))
+      .then((copied) => showToast(copied ? "Enlace directo al movimiento copiado" : "No se pudo copiar el enlace", !copied));
+    return;
+  }
 });
 $("#clear-history-filters").addEventListener("click", () => {
   clearTimeout(historySearchTimer);
@@ -2497,6 +2583,10 @@ $("#clear-history-filters").addEventListener("click", () => {
   $("#history-range").value = "";
   syncHistoryDateBounds();
   updateHistoryFilters();
+});
+$("#share-history-view").addEventListener("click", async () => {
+  const copied = await copyToClipboard(shareHistoryView());
+  showToast(copied ? "Enlace del historial copiado" : "No se pudo copiar el enlace", !copied);
 });
 $("#history-more").addEventListener("click", async (event) => {
   const button = event.currentTarget;
@@ -2641,6 +2731,12 @@ $("#copy-event-detail-id").addEventListener("click", async () => {
   if (!eventId) return;
   const copied = await copyToClipboard(eventId);
   showToast(copied ? "UUID del movimiento copiado" : "No se pudo copiar el UUID", !copied);
+});
+$("#copy-event-detail-link").addEventListener("click", async () => {
+  const eventId = $("#event-detail-id").textContent;
+  if (!eventId) return;
+  const copied = await copyToClipboard(eventDetailUrl(eventId));
+  showToast(copied ? "Enlace directo al movimiento copiado" : "No se pudo copiar el enlace", !copied);
 });
 restoreInventoryView();
 restoreSharedInventoryView();
