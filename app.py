@@ -63,7 +63,11 @@ def is_database_busy(error: sqlite3.OperationalError) -> bool:
 
 
 def send_database_busy(handler: BaseHTTPRequestHandler) -> None:
-    handler.send_json(503, {"error": "El almacén está ocupado por otra operación. Espera un momento e inténtalo de nuevo."})
+    handler.send_json(
+        503,
+        {"error": "El almacén está ocupado por otra operación. Espera un segundo e inténtalo de nuevo."},
+        headers={"Retry-After": "1"},
+    )
 
 
 def like_contains(value: str) -> str:
@@ -287,6 +291,14 @@ def update_item_details(db: sqlite3.Connection, item_id: int, data: dict) -> dic
         item = item_or_404(db, item_id)
         if item["archived_at"] is not None:
             raise DomainError("El artículo está archivado; restáuralo antes de modificarlo", 409)
+        for key, column in (("expected_sku", "sku"), ("expected_name", "name")):
+            if key not in data:
+                continue
+            expected_value = data[key]
+            if not isinstance(expected_value, str):
+                raise DomainError(f"{key} no es válido")
+            if expected_value != item[column]:
+                raise DomainError("El código o nombre cambió en otra sesión. Recarga el catálogo y revisa el artículo antes de guardar.", 409)
         existing_skus = db.execute("SELECT id, sku FROM items WHERE id != ?", (item_id,)).fetchall()
         if any(normalize_search_text(row["sku"]) == normalized_sku for row in existing_skus):
             raise DomainError("Ya existe un artículo con ese código", 409)
@@ -331,13 +343,23 @@ def prepare_items_csv(content: str) -> tuple[list[dict], list[str]]:
         ]
         prepared = []
         batch_skus = set()
+        rows_seen = 0
         for row in reader:
+            rows_seen += 1
+            if rows_seen > 10_000:
+                raise DomainError("El CSV admite un máximo de 10.000 filas")
             line_number = reader.line_num
             if None in row:
                 raise DomainError(f"Fila {line_number}: hay más valores que columnas")
             values = {key: (value or "").strip() for key, value in row.items()}
             if not any(values.values()):
                 continue
+            repeated_header = len(headers) > 2 and all(
+                normalize_search_text(values.get(header, "")) == normalize_search_text((original_header or "").strip())
+                for header, original_header in zip(headers, original_headers)
+            )
+            if repeated_header:
+                raise DomainError(f"Fila {line_number}: el CSV contiene encabezados repetidos")
             sku = values.get("codigo", "")
             name = values.get("articulo", "")
             location = values.get("ubicacion", "")
@@ -463,7 +485,11 @@ def prepare_count_sheet(content: str) -> tuple[list[dict], int]:
         seen_items = set()
         seen_events = set()
         skipped = 0
+        rows_seen = 0
         for row in reader:
+            rows_seen += 1
+            if rows_seen > 10_000:
+                raise DomainError("La hoja admite un máximo de 10.000 filas")
             line_number = reader.line_num
             if None in row:
                 raise DomainError(f"Fila {line_number}: hay más valores que columnas")
@@ -508,13 +534,406 @@ def prepare_count_sheet(content: str) -> tuple[list[dict], int]:
                 "target_stock": target_stock,
                 "reason": reason,
             })
-            if len(prepared) > 10_000:
-                raise DomainError("La hoja admite un máximo de 10.000 recuentos")
     except csv.Error as error:
         raise DomainError(f"CSV no válido: {error}")
     if not prepared:
         raise DomainError("No hay recuentos físicos rellenados en la hoja")
     return prepared, skipped
+
+
+def prepare_minimum_stock_sheet(content: str) -> tuple[list[dict], int]:
+    try:
+        content = content.lstrip("\ufeff")
+        try:
+            delimiter = csv.Sniffer().sniff(content[:4096], delimiters=",;").delimiter
+        except csv.Error:
+            delimiter = ","
+        reader = csv.DictReader(io.StringIO(content), delimiter=delimiter, strict=True)
+        if not reader.fieldnames:
+            raise DomainError("La hoja de mínimos debe incluir encabezados")
+        headers = [
+            "_".join(normalize_search_text(header.strip()).replace("-", " ").split()) if header else ""
+            for header in reader.fieldnames
+        ]
+        if len(set(headers)) != len(headers):
+            raise DomainError("La hoja de mínimos contiene encabezados duplicados")
+        reader.fieldnames = headers
+        required = {"item_id", "codigo", "ubicacion", "stock_minimo_actual", "stock_minimo_nuevo"}
+        if not required.issubset(headers):
+            raise DomainError("La hoja debe incluir item_id, codigo, ubicacion, stock_minimo_actual y stock_minimo_nuevo")
+        prepared = []
+        seen_items = set()
+        skipped = 0
+        rows_seen = 0
+        for row in reader:
+            rows_seen += 1
+            if rows_seen > 10_000:
+                raise DomainError("La hoja admite un máximo de 10.000 filas")
+            line_number = reader.line_num
+            if None in row:
+                raise DomainError(f"Fila {line_number}: hay más valores que columnas")
+            values = {key: (value or "").strip() for key, value in row.items()}
+            if not any(values.values()):
+                continue
+            target_raw = values.get("stock_minimo_nuevo", "")
+            if not target_raw:
+                skipped += 1
+                continue
+            item_id = parse_positive_id(values.get("item_id"))
+            try:
+                expected_minimum = int(values.get("stock_minimo_actual", ""))
+                target_minimum = int(target_raw)
+            except ValueError:
+                raise DomainError(f"Fila {line_number}: los mínimos deben ser enteros no negativos")
+            if not 0 <= expected_minimum <= MAX_SAFE_INTEGER:
+                raise DomainError(f"Fila {line_number}: stock_minimo_actual no es válido")
+            if not 0 <= target_minimum <= MAX_SAFE_INTEGER:
+                raise DomainError(f"Fila {line_number}: stock_minimo_nuevo debe estar entre 0 y {MAX_SAFE_INTEGER}")
+            if item_id in seen_items:
+                raise DomainError(f"Fila {line_number}: el artículo {item_id} aparece más de una vez", 409)
+            seen_items.add(item_id)
+            prepared.append({
+                "line_number": line_number,
+                "item_id": item_id,
+                "sku": values.get("codigo", ""),
+                "location": values.get("ubicacion", ""),
+                "expected_minimum": expected_minimum,
+                "target_minimum": target_minimum,
+            })
+    except csv.Error as error:
+        raise DomainError(f"CSV no válido: {error}")
+    if not prepared:
+        raise DomainError("No hay nuevos mínimos rellenados en la hoja")
+    return prepared, skipped
+
+
+def validate_minimum_stock_snapshot(db: sqlite3.Connection, row: dict) -> dict:
+    item = item_or_404(db, row["item_id"])
+    if item["archived_at"] is not None:
+        raise DomainError(f"Fila {row['line_number']}: el artículo está archivado", 409)
+    if not matches_csv_snapshot(item["sku"], row["sku"]):
+        raise DomainError(f"Fila {row['line_number']}: el código cambió desde que se descargó la hoja. Descarga una nueva.", 409)
+    if not matches_csv_snapshot(item["location"], row["location"]):
+        raise DomainError(f"Fila {row['line_number']}: la ubicación cambió desde que se descargó la hoja. Descarga una nueva.", 409)
+    if item["minimum_stock"] != row["expected_minimum"]:
+        raise DomainError(f"Fila {row['line_number']}: el mínimo de {item['sku']} cambió desde que se descargó la hoja. Descarga una nueva.", 409)
+    return item
+
+
+def preview_minimum_stock_sheet(db: sqlite3.Connection, content: str) -> dict:
+    prepared, skipped = prepare_minimum_stock_sheet(content)
+    changes = 0
+    no_change = 0
+    sample = []
+    for row in prepared:
+        item = validate_minimum_stock_snapshot(db, row)
+        changed = row["target_minimum"] != row["expected_minimum"]
+        if changed:
+            changes += 1
+        else:
+            no_change += 1
+        if len(sample) < 10:
+            sample.append({
+                "item_id": item["id"],
+                "sku": item["sku"],
+                "name": item["name"],
+                "location": item["location"],
+                "current_minimum": row["expected_minimum"],
+                "target_minimum": row["target_minimum"],
+                "changed": changed,
+            })
+    return {
+        "items_submitted": len(prepared),
+        "changes_to_apply": changes,
+        "no_change": no_change,
+        "skipped_blank_minimums": skipped,
+        "sample": sample,
+    }
+
+
+def import_minimum_stock_sheet(db: sqlite3.Connection, content: str) -> dict:
+    prepared, skipped = prepare_minimum_stock_sheet(content)
+    changed = 0
+    no_change = 0
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        for row in prepared:
+            item = validate_minimum_stock_snapshot(db, row)
+            if row["target_minimum"] == item["minimum_stock"]:
+                no_change += 1
+                continue
+            db.execute("UPDATE items SET minimum_stock=? WHERE id=?", (row["target_minimum"], row["item_id"]))
+            changed += 1
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {
+        "items_submitted": len(prepared),
+        "minimums_updated": changed,
+        "no_change": no_change,
+        "skipped_blank_minimums": skipped,
+    }
+
+
+def prepare_location_sheet(content: str) -> tuple[list[dict], int]:
+    try:
+        content = content.lstrip("\ufeff")
+        try:
+            delimiter = csv.Sniffer().sniff(content[:4096], delimiters=",;").delimiter
+        except csv.Error:
+            delimiter = ","
+        reader = csv.DictReader(io.StringIO(content), delimiter=delimiter, strict=True)
+        if not reader.fieldnames:
+            raise DomainError("La hoja de ubicaciones debe incluir encabezados")
+        headers = [
+            "_".join(normalize_search_text(header.strip()).replace("-", " ").split()) if header else ""
+            for header in reader.fieldnames
+        ]
+        if len(set(headers)) != len(headers):
+            raise DomainError("La hoja de ubicaciones contiene encabezados duplicados")
+        reader.fieldnames = headers
+        required = {"item_id", "codigo", "ubicacion_actual", "ubicacion_nueva", "limpiar_ubicacion"}
+        if not required.issubset(headers):
+            raise DomainError("La hoja debe incluir item_id, codigo, ubicacion_actual, ubicacion_nueva y limpiar_ubicacion")
+        prepared = []
+        seen_items = set()
+        skipped = 0
+        rows_seen = 0
+        for row in reader:
+            rows_seen += 1
+            if rows_seen > 10_000:
+                raise DomainError("La hoja admite un máximo de 10.000 filas")
+            line_number = reader.line_num
+            if None in row:
+                raise DomainError(f"Fila {line_number}: hay más valores que columnas")
+            values = {key: (value or "").strip() for key, value in row.items()}
+            if not any(values.values()):
+                continue
+            clear_raw = values.get("limpiar_ubicacion", "").casefold()
+            if clear_raw not in {"", "true", "false", "1", "0", "si", "sí", "no"}:
+                raise DomainError(f"Fila {line_number}: limpiar_ubicacion debe ser true o false")
+            clear_location = clear_raw in {"true", "1", "si", "sí"}
+            target_location = values.get("ubicacion_nueva", "")
+            if clear_location and target_location:
+                raise DomainError(f"Fila {line_number}: indica una ubicación nueva o marca limpiar_ubicacion, no ambas")
+            if not target_location and not clear_location:
+                skipped += 1
+                continue
+            if len(target_location) > 80:
+                raise DomainError(f"Fila {line_number}: la ubicación nueva debe tener 80 caracteres como máximo")
+            item_id = parse_positive_id(values.get("item_id"))
+            if item_id in seen_items:
+                raise DomainError(f"Fila {line_number}: el artículo {item_id} aparece más de una vez", 409)
+            seen_items.add(item_id)
+            prepared.append({
+                "line_number": line_number,
+                "item_id": item_id,
+                "sku": values.get("codigo", ""),
+                "expected_location": values.get("ubicacion_actual", ""),
+                "target_location": target_location,
+            })
+    except csv.Error as error:
+        raise DomainError(f"CSV no válido: {error}")
+    if not prepared:
+        raise DomainError("No hay cambios de ubicación rellenados en la hoja")
+    return prepared, skipped
+
+
+def validate_location_snapshot(db: sqlite3.Connection, row: dict) -> dict:
+    item = item_or_404(db, row["item_id"])
+    if item["archived_at"] is not None:
+        raise DomainError(f"Fila {row['line_number']}: el artículo está archivado", 409)
+    if not matches_csv_snapshot(item["sku"], row["sku"]):
+        raise DomainError(f"Fila {row['line_number']}: el código cambió desde que se descargó la hoja. Descarga una nueva.", 409)
+    if not matches_csv_snapshot(item["location"], row["expected_location"]):
+        raise DomainError(f"Fila {row['line_number']}: la ubicación cambió desde que se descargó la hoja. Descarga una nueva.", 409)
+    return item
+
+
+def preview_location_sheet(db: sqlite3.Connection, content: str) -> dict:
+    prepared, skipped = prepare_location_sheet(content)
+    changes = 0
+    no_change = 0
+    sample = []
+    for row in prepared:
+        item = validate_location_snapshot(db, row)
+        changed = (row["target_location"] or None) != (item["location"] or None)
+        changes += int(changed)
+        no_change += int(not changed)
+        if len(sample) < 10:
+            sample.append({
+                "sku": item["sku"],
+                "name": item["name"],
+                "current_location": item["location"],
+                "target_location": row["target_location"],
+                "changed": changed,
+            })
+    return {
+        "items_submitted": len(prepared),
+        "changes_to_apply": changes,
+        "no_change": no_change,
+        "skipped_blank_locations": skipped,
+        "sample": sample,
+    }
+
+
+def import_location_sheet(db: sqlite3.Connection, content: str) -> dict:
+    prepared, skipped = prepare_location_sheet(content)
+    changed = 0
+    no_change = 0
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        for row in prepared:
+            item = validate_location_snapshot(db, row)
+            target_location = row["target_location"] or None
+            if target_location == (item["location"] or None):
+                no_change += 1
+                continue
+            db.execute("UPDATE items SET location=? WHERE id=?", (target_location, row["item_id"]))
+            changed += 1
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {
+        "items_submitted": len(prepared),
+        "locations_updated": changed,
+        "no_change": no_change,
+        "skipped_blank_locations": skipped,
+    }
+
+
+def prepare_crud_stock_sheet(content: str) -> tuple[list[dict], int]:
+    try:
+        content = content.lstrip("\ufeff")
+        try:
+            delimiter = csv.Sniffer().sniff(content[:4096], delimiters=",;").delimiter
+        except csv.Error:
+            delimiter = ","
+        reader = csv.DictReader(io.StringIO(content), delimiter=delimiter, strict=True)
+        if not reader.fieldnames:
+            raise DomainError("La hoja de stock CRUD debe incluir encabezados")
+        headers = [
+            "_".join(normalize_search_text(header.strip()).replace("-", " ").split()) if header else ""
+            for header in reader.fieldnames
+        ]
+        if len(set(headers)) != len(headers):
+            raise DomainError("La hoja de stock CRUD contiene encabezados duplicados")
+        reader.fieldnames = headers
+        required = {"item_id", "codigo", "ubicacion", "stock_crud_actual", "stock_crud_nuevo"}
+        if not required.issubset(headers):
+            raise DomainError("La hoja debe incluir item_id, codigo, ubicacion, stock_crud_actual y stock_crud_nuevo")
+        prepared = []
+        seen_items = set()
+        skipped = 0
+        rows_seen = 0
+        for row in reader:
+            rows_seen += 1
+            if rows_seen > 10_000:
+                raise DomainError("La hoja admite un máximo de 10.000 filas")
+            line_number = reader.line_num
+            if None in row:
+                raise DomainError(f"Fila {line_number}: hay más valores que columnas")
+            values = {key: (value or "").strip() for key, value in row.items()}
+            if not any(values.values()):
+                continue
+            target_raw = values.get("stock_crud_nuevo", "")
+            if not target_raw:
+                skipped += 1
+                continue
+            item_id = parse_positive_id(values.get("item_id"))
+            try:
+                expected_stock = int(values.get("stock_crud_actual", ""))
+                target_stock = int(target_raw)
+            except ValueError:
+                raise DomainError(f"Fila {line_number}: los stocks CRUD deben ser enteros no negativos")
+            if not 0 <= expected_stock <= MAX_SAFE_INTEGER:
+                raise DomainError(f"Fila {line_number}: stock_crud_actual no es válido")
+            if not 0 <= target_stock <= MAX_SAFE_INTEGER:
+                raise DomainError(f"Fila {line_number}: stock_crud_nuevo debe estar entre 0 y {MAX_SAFE_INTEGER}")
+            if item_id in seen_items:
+                raise DomainError(f"Fila {line_number}: el artículo {item_id} aparece más de una vez", 409)
+            seen_items.add(item_id)
+            prepared.append({
+                "line_number": line_number,
+                "item_id": item_id,
+                "sku": values.get("codigo", ""),
+                "location": values.get("ubicacion", ""),
+                "expected_stock": expected_stock,
+                "target_stock": target_stock,
+            })
+    except csv.Error as error:
+        raise DomainError(f"CSV no válido: {error}")
+    if not prepared:
+        raise DomainError("No hay nuevos stocks CRUD rellenados en la hoja")
+    return prepared, skipped
+
+
+def validate_crud_stock_snapshot(db: sqlite3.Connection, row: dict) -> dict:
+    item = item_or_404(db, row["item_id"])
+    if item["archived_at"] is not None:
+        raise DomainError(f"Fila {row['line_number']}: el artículo está archivado", 409)
+    if not matches_csv_snapshot(item["sku"], row["sku"]):
+        raise DomainError(f"Fila {row['line_number']}: el código cambió desde que se descargó la hoja. Descarga una nueva.", 409)
+    if not matches_csv_snapshot(item["location"], row["location"]):
+        raise DomainError(f"Fila {row['line_number']}: la ubicación cambió desde que se descargó la hoja. Descarga una nueva.", 409)
+    if item["crud_stock"] != row["expected_stock"]:
+        raise DomainError(f"Fila {row['line_number']}: el stock CRUD de {item['sku']} cambió desde que se descargó la hoja. Descarga una nueva.", 409)
+    return item
+
+
+def preview_crud_stock_sheet(db: sqlite3.Connection, content: str) -> dict:
+    prepared, skipped = prepare_crud_stock_sheet(content)
+    changes = 0
+    no_change = 0
+    sample = []
+    for row in prepared:
+        item = validate_crud_stock_snapshot(db, row)
+        changed = row["target_stock"] != row["expected_stock"]
+        changes += int(changed)
+        no_change += int(not changed)
+        if len(sample) < 10:
+            sample.append({
+                "sku": item["sku"],
+                "name": item["name"],
+                "location": item["location"],
+                "current_stock": row["expected_stock"],
+                "target_stock": row["target_stock"],
+                "changed": changed,
+            })
+    return {
+        "items_submitted": len(prepared),
+        "changes_to_apply": changes,
+        "no_change": no_change,
+        "skipped_blank_stocks": skipped,
+        "sample": sample,
+    }
+
+
+def import_crud_stock_sheet(db: sqlite3.Connection, content: str) -> dict:
+    prepared, skipped = prepare_crud_stock_sheet(content)
+    changed = 0
+    no_change = 0
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        for row in prepared:
+            item = validate_crud_stock_snapshot(db, row)
+            if row["target_stock"] == item["crud_stock"]:
+                no_change += 1
+                continue
+            db.execute("UPDATE items SET crud_stock=? WHERE id=?", (row["target_stock"], row["item_id"]))
+            changed += 1
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {
+        "items_submitted": len(prepared),
+        "stocks_updated": changed,
+        "no_change": no_change,
+        "skipped_blank_stocks": skipped,
+    }
 
 
 def existing_count_event(db: sqlite3.Connection, row: dict, delta: int):
@@ -560,6 +979,8 @@ def preview_count_sheet(db: sqlite3.Connection, content: str) -> dict:
     already_applied = 0
     no_change = 0
     total_adjustment = 0
+    low_stock_after_count = 0
+    units_to_restock_after = 0
     sample = []
     for row in prepared:
         item = item_or_404(db, row["item_id"])
@@ -570,6 +991,9 @@ def preview_count_sheet(db: sqlite3.Connection, content: str) -> dict:
             continue
         _, current_stock, _ = validate_count_snapshot(db, row)
         delta = row["target_stock"] - current_stock
+        if item["minimum_stock"] > 0 and row["target_stock"] < item["minimum_stock"]:
+            low_stock_after_count += 1
+            units_to_restock_after += item["minimum_stock"] - row["target_stock"]
         if delta:
             adjustments += 1
             total_adjustment += abs(delta)
@@ -596,6 +1020,8 @@ def preview_count_sheet(db: sqlite3.Connection, content: str) -> dict:
         "already_applied": already_applied,
         "skipped_blank_counts": skipped,
         "absolute_adjustment_units": str(total_adjustment),
+        "low_stock_after_count": low_stock_after_count,
+        "units_to_restock_after": str(units_to_restock_after),
         "sample": sample,
     }
 
@@ -606,6 +1032,8 @@ def import_count_sheet(db: sqlite3.Connection, content: str) -> dict:
     no_change = 0
     already_applied = 0
     absolute_adjustment_units = 0
+    low_stock_after_count = 0
+    units_to_restock_after = 0
     db.execute("BEGIN IMMEDIATE")
     try:
         stamp = now()
@@ -617,6 +1045,9 @@ def import_count_sheet(db: sqlite3.Connection, content: str) -> dict:
                 continue
             item, current_stock, current_version = validate_count_snapshot(db, row)
             delta = row["target_stock"] - current_stock
+            if item["minimum_stock"] > 0 and row["target_stock"] < item["minimum_stock"]:
+                low_stock_after_count += 1
+                units_to_restock_after += item["minimum_stock"] - row["target_stock"]
             if not delta:
                 no_change += 1
                 continue
@@ -646,6 +1077,8 @@ def import_count_sheet(db: sqlite3.Connection, content: str) -> dict:
         "counts_submitted": len(prepared),
         "adjustments_created": created,
         "absolute_adjustment_units": str(absolute_adjustment_units),
+        "low_stock_after_count": low_stock_after_count,
+        "units_to_restock_after": str(units_to_restock_after),
         "no_change": no_change,
         "already_applied": already_applied,
         "skipped_blank_counts": skipped,
@@ -778,10 +1211,18 @@ def rebuild_projection(db: sqlite3.Connection, item_id: int | None = None) -> di
             current = 0
             version = 0
             events = db.execute(
-                "SELECT event_type, quantity, version FROM stock_events WHERE item_id = ? ORDER BY id",
+                "SELECT event_type, quantity, version, target_stock FROM stock_events WHERE item_id = ? ORDER BY id",
                 (item["id"],),
             ).fetchall()
             for event in events:
+                if event["event_type"] not in {"RECEIPT", "CONSUMPTION", "ADJUSTMENT"}:
+                    raise DomainError(f"El historial del artículo {item['id']} contiene un tipo de movimiento no válido", 409)
+                if not isinstance(event["quantity"], int) or not 0 < abs(event["quantity"]) <= MAX_SAFE_INTEGER:
+                    raise DomainError(f"El historial del artículo {item['id']} contiene una cantidad no válida", 409)
+                if event["event_type"] in {"RECEIPT", "CONSUMPTION"} and event["quantity"] < 1:
+                    raise DomainError(f"El historial del artículo {item['id']} contiene una cantidad no positiva", 409)
+                if not isinstance(event["version"], int) or not 1 <= event["version"] <= MAX_SAFE_INTEGER:
+                    raise DomainError(f"El historial del artículo {item['id']} contiene una versión no válida", 409)
                 if event["event_type"] == "RECEIPT":
                     current += event["quantity"]
                 elif event["event_type"] == "CONSUMPTION":
@@ -790,6 +1231,12 @@ def rebuild_projection(db: sqlite3.Connection, item_id: int | None = None) -> di
                     current += event["quantity"]
                 if current < 0:
                     raise DomainError(f"El historial del artículo {item['id']} produce stock negativo", 409)
+                if current > MAX_SAFE_INTEGER:
+                    raise DomainError(f"El historial del artículo {item['id']} supera el máximo de stock permitido", 409)
+                if event["event_type"] == "ADJUSTMENT" and event["target_stock"] is not None:
+                    target = event["target_stock"]
+                    if not isinstance(target, int) or not 0 <= target <= MAX_SAFE_INTEGER or target != current:
+                        raise DomainError(f"El ajuste del artículo {item['id']} no coincide con su stock objetivo", 409)
                 version = max(version, event["version"])
             db.execute(
                 """INSERT INTO stock_projection(item_id, quantity, version, updated_at) VALUES (?, ?, ?, ?)
@@ -869,26 +1316,83 @@ def seed_demo(db: sqlite3.Connection) -> dict:
     return {"items_created": len(examples), "events_created": created_events}
 
 
+def audit_value(value: object) -> object:
+    if isinstance(value, dict):
+        return {str(key): audit_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [audit_value(item) for item in value]
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
 def audit_projection(db: sqlite3.Connection) -> dict:
     out_of_order_items = set()
+    invalid_version_values = set()
+    invalid_version_events: dict[int, dict[str, object]] = {}
+    invalid_event_semantics: dict[int, dict[str, object]] = {}
+    negative_balance_items = set()
+    negative_balance_events: dict[int, dict[str, object]] = {}
     expected_versions: dict[int, int] = {}
-    for event in db.execute("SELECT item_id, version FROM stock_events ORDER BY item_id, id"):
+    replayed_balances: dict[int, int] = {}
+    for event in db.execute("SELECT item_id, event_id, version, event_type, quantity, target_stock FROM stock_events ORDER BY item_id, id"):
         expected = expected_versions.get(event["item_id"], 0) + 1
-        if event["version"] != expected:
+        if not isinstance(event["version"], int) or not 1 <= event["version"] <= MAX_SAFE_INTEGER:
+            invalid_version_values.add(event["item_id"])
+        if not isinstance(event["version"], int) or event["version"] != expected:
             out_of_order_items.add(event["item_id"])
+            invalid_version_events.setdefault(event["item_id"], {
+                "event_id": event["event_id"],
+                "expected_version": expected,
+                "actual_version": event["version"],
+            })
         expected_versions[event["item_id"]] = expected
+        quantity_valid = isinstance(event["quantity"], int)
+        quantity = event["quantity"] if quantity_valid else 0
+        delta = -quantity if event["event_type"] == "CONSUMPTION" else quantity
+        replayed_balances[event["item_id"]] = replayed_balances.get(event["item_id"], 0) + delta
+        event_problem = None
+        if not quantity_valid:
+            event_problem = "cantidad_no_entera"
+        elif event["event_type"] not in {"RECEIPT", "CONSUMPTION", "ADJUSTMENT"}:
+            event_problem = "tipo_desconocido"
+        elif abs(quantity) > MAX_SAFE_INTEGER:
+            event_problem = "cantidad_fuera_de_rango"
+        elif event["event_type"] in {"RECEIPT", "CONSUMPTION"} and quantity <= 0:
+            event_problem = "cantidad_no_positiva"
+        elif replayed_balances[event["item_id"]] > MAX_SAFE_INTEGER:
+            event_problem = "saldo_fuera_de_rango"
+        elif event["event_type"] == "ADJUSTMENT" and event["target_stock"] is not None:
+            target_stock = event["target_stock"]
+            if not isinstance(target_stock, int):
+                event_problem = "objetivo_no_entero"
+            elif not 0 <= target_stock <= MAX_SAFE_INTEGER:
+                event_problem = "objetivo_fuera_de_rango"
+            elif target_stock != replayed_balances[event["item_id"]]:
+                event_problem = "objetivo_no_coincide"
+        if event_problem:
+            invalid_event_semantics.setdefault(event["item_id"], {
+                "event_id": event["event_id"],
+                "reason": event_problem,
+                "stock_after": replayed_balances[event["item_id"]],
+                "target_stock": event["target_stock"],
+            })
+        if replayed_balances[event["item_id"]] < 0:
+            negative_balance_items.add(event["item_id"])
+            negative_balance_events.setdefault(event["item_id"], {
+                "event_id": event["event_id"],
+                "stock_after": replayed_balances[event["item_id"]],
+                "version": event["version"],
+            })
     rows = db.execute(
         """SELECT i.id AS item_id, i.sku, i.name,
                   p.quantity AS projected_stock, p.version AS projected_version,
                   COUNT(e.id) AS replayed_event_count,
                   COALESCE(MAX(e.version), 0) AS replayed_version,
                   COALESCE(MIN(e.version), 0) AS first_event_version,
-                  COALESCE(MAX(e.version), 0) AS last_event_version,
-                  COALESCE(SUM(CASE
-                      WHEN e.event_type='RECEIPT' THEN e.quantity
-                      WHEN e.event_type='CONSUMPTION' THEN -e.quantity
-                      WHEN e.event_type='ADJUSTMENT' THEN e.quantity
-                      ELSE 0 END), 0) AS replayed_stock
+                  COALESCE(MAX(e.version), 0) AS last_event_version
            FROM items i
            LEFT JOIN stock_projection p ON p.item_id=i.id
            LEFT JOIN stock_events e ON e.item_id=i.id
@@ -897,6 +1401,7 @@ def audit_projection(db: sqlite3.Connection) -> dict:
     ).fetchall()
     mismatches = []
     for row in rows:
+        replayed_stock = replayed_balances.get(row["item_id"], 0)
         missing_projection = row["projected_stock"] is None or row["projected_version"] is None
         version_sequence_valid = (
             row["replayed_event_count"] == 0
@@ -906,27 +1411,36 @@ def audit_projection(db: sqlite3.Connection) -> dict:
                 and row["item_id"] not in out_of_order_items
             )
         )
+        balance_sequence_valid = row["item_id"] not in negative_balance_items
+        event_semantics_valid = row["item_id"] not in invalid_event_semantics
         projection_mismatch = (
             missing_projection
-            or row["projected_stock"] != row["replayed_stock"]
+            or row["projected_stock"] != replayed_stock
             or row["projected_version"] != row["replayed_version"]
         )
         if (
             projection_mismatch
             or not version_sequence_valid
+            or not balance_sequence_valid
+            or not event_semantics_valid
         ):
             mismatches.append({
-                "item_id": row["item_id"],
-                "sku": row["sku"],
-                "name": row["name"],
-                "projected_stock": row["projected_stock"],
-                "replayed_stock": row["replayed_stock"],
-                "projected_version": row["projected_version"],
-                "replayed_version": row["replayed_version"],
-                "replayed_event_count": row["replayed_event_count"],
-                "first_event_version": row["first_event_version"],
-                "last_event_version": row["last_event_version"],
+                "item_id": audit_value(row["item_id"]),
+                "sku": audit_value(row["sku"]),
+                "name": audit_value(row["name"]),
+                "projected_stock": audit_value(row["projected_stock"]),
+                "replayed_stock": replayed_stock,
+                "projected_version": audit_value(row["projected_version"]),
+                "replayed_version": audit_value(row["replayed_version"]),
+                "replayed_event_count": audit_value(row["replayed_event_count"]),
+                "first_event_version": audit_value(row["first_event_version"]),
+                "last_event_version": audit_value(row["last_event_version"]),
                 "version_sequence_valid": version_sequence_valid,
+                "invalid_version_event": audit_value(invalid_version_events.get(row["item_id"])),
+                "balance_sequence_valid": balance_sequence_valid,
+                "event_semantics_valid": event_semantics_valid,
+                "invalid_event_semantics": audit_value(invalid_event_semantics.get(row["item_id"])),
+                "negative_balance_event": audit_value(negative_balance_events.get(row["item_id"])),
                 "projection_mismatch": projection_mismatch,
                 "missing_projection": missing_projection,
             })
@@ -934,7 +1448,12 @@ def audit_projection(db: sqlite3.Connection) -> dict:
         "consistent": not mismatches,
         "items_checked": len(rows),
         "mismatch_count": len(mismatches),
-        "repairable": any(item["projection_mismatch"] for item in mismatches),
+        "repairable": (
+            not negative_balance_items
+            and not invalid_event_semantics
+            and not invalid_version_values
+            and any(item["projection_mismatch"] for item in mismatches)
+        ),
         "mismatches": mismatches,
     }
 
@@ -945,13 +1464,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: object) -> None:
         print(f"[{self.log_date_time_string()}] {fmt % args}")
 
-    def send_json(self, status: int, value: object) -> None:
+    def send_json(self, status: int, value: object, headers: dict[str, str] | None = None) -> None:
         payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, header_value in (headers or {}).items():
+            self.send_header(name, header_value)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -1043,7 +1564,11 @@ class Handler(BaseHTTPRequestHandler):
                     location_missing = params.get("location_missing", ["false"])[0]
                     differences_only = params.get("differences_only", ["false"])[0]
                     low_stock_only = params.get("low_stock", ["false"])[0]
+                    no_minimum_only = params.get("no_minimum", ["false"])[0]
+                    zero_stock_only = params.get("zero_stock", ["false"])[0]
+                    crud_zero_only = params.get("crud_zero", ["false"])[0]
                     no_movements_only = params.get("no_movements", ["false"])[0]
+                    difference_direction = params.get("difference_direction", [""])[0]
                     archived_only = params.get("archived_only", ["false"])[0]
                     sort_order = params.get("sort", ["name"])[0]
                     if len(search_term) > 120:
@@ -1056,8 +1581,16 @@ class Handler(BaseHTTPRequestHandler):
                         raise DomainError("differences_only debe ser true o false")
                     if low_stock_only not in {"true", "false"}:
                         raise DomainError("low_stock debe ser true o false")
+                    if no_minimum_only not in {"true", "false"}:
+                        raise DomainError("no_minimum debe ser true o false")
+                    if zero_stock_only not in {"true", "false"}:
+                        raise DomainError("zero_stock debe ser true o false")
+                    if crud_zero_only not in {"true", "false"}:
+                        raise DomainError("crud_zero debe ser true o false")
                     if no_movements_only not in {"true", "false"}:
                         raise DomainError("no_movements debe ser true o false")
+                    if difference_direction not in {"", "crud-more", "events-more"}:
+                        raise DomainError("difference_direction debe ser crud-more o events-more")
                     if archived_only not in {"true", "false"}:
                         raise DomainError("archived_only debe ser true o false")
                     order_by = {
@@ -1067,12 +1600,18 @@ class Handler(BaseHTTPRequestHandler):
                         "low-stock": "CASE WHEN i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock THEN 0 ELSE 1 END, CASE WHEN i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock THEN i.minimum_stock - COALESCE(p.quantity, 0) ELSE 0 END DESC, COALESCE(p.quantity, 0), normalize_search_text(i.name), i.id",
                         "stock-asc": "COALESCE(p.quantity, 0), normalize_search_text(i.name), i.id",
                         "stock-desc": "COALESCE(p.quantity, 0) DESC, normalize_search_text(i.name), i.id",
+                        "crud-asc": "i.crud_stock, normalize_search_text(i.name), i.id",
+                        "crud-desc": "i.crud_stock DESC, normalize_search_text(i.name), i.id",
+                        "minimum-asc": "i.minimum_stock, normalize_search_text(i.name), i.id",
+                        "minimum-desc": "i.minimum_stock DESC, normalize_search_text(i.name), i.id",
+                        "crud-excess": "(i.crud_stock - COALESCE(p.quantity, 0)) DESC, normalize_search_text(i.name), i.id",
+                        "events-excess": "(i.crud_stock - COALESCE(p.quantity, 0)), normalize_search_text(i.name), i.id",
                         "difference": "ABS(i.crud_stock - COALESCE(p.quantity, 0)) DESC, normalize_search_text(i.name), i.id",
                         "activity": "last_event_at DESC, normalize_search_text(i.name), i.id",
                         "archived": "i.archived_at DESC, normalize_search_text(i.name), i.id",
                     }.get(sort_order)
                     if order_by is None:
-                        raise DomainError("sort debe ser name, sku, location, low-stock, stock-asc, stock-desc, difference, activity o archived")
+                        raise DomainError("sort debe ser name, sku, location, low-stock, stock-asc, stock-desc, crud-asc, crud-desc, minimum-asc, minimum-desc, crud-excess, events-excess, difference, activity o archived")
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
@@ -1098,8 +1637,18 @@ class Handler(BaseHTTPRequestHandler):
                         clauses.append("trim(COALESCE(i.location, '')) = ''")
                     if differences_only == "true":
                         clauses.append("i.crud_stock != COALESCE(p.quantity, 0)")
+                    if difference_direction == "crud-more":
+                        clauses.append("i.crud_stock > COALESCE(p.quantity, 0)")
+                    elif difference_direction == "events-more":
+                        clauses.append("COALESCE(p.quantity, 0) > i.crud_stock")
                     if low_stock_only == "true":
                         clauses.append("i.minimum_stock > 0 AND COALESCE(p.quantity, 0) < i.minimum_stock")
+                    if no_minimum_only == "true":
+                        clauses.append("i.minimum_stock = 0")
+                    if zero_stock_only == "true":
+                        clauses.append("COALESCE(p.quantity, 0) = 0")
+                    if crud_zero_only == "true":
+                        clauses.append("i.crud_stock = 0")
                     if no_movements_only == "true":
                         clauses.append("NOT EXISTS (SELECT 1 FROM stock_events e WHERE e.item_id=i.id)")
                     clauses.append("i.archived_at IS NOT NULL" if archived_only == "true" else "i.archived_at IS NULL")
@@ -1144,10 +1693,78 @@ class Handler(BaseHTTPRequestHandler):
                             item["minimum_stock"] - item["event_stock"],
                         ])
                     self.send_csv(output.getvalue(), csv_snapshot_filename("lista-reposicion"))
+                elif path == "/api/items/zero-stock.csv":
+                    zero_stock_items = [item for item in list_items(db) if item["event_stock"] == 0]
+                    zero_stock_items.sort(key=lambda item: (
+                        not normalize_search_text((item["location"] or "").strip()),
+                        normalize_search_text((item["location"] or "").strip()),
+                        item["sku"].casefold(),
+                        item["id"],
+                    ))
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow([
+                        "item_id", "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos",
+                        "stock_minimo", "tiene_movimientos", "ultimo_movimiento_utc",
+                    ])
+                    for item in zero_stock_items:
+                        writer.writerow([
+                            item["id"], spreadsheet_safe_text(item["sku"]), spreadsheet_safe_text(item["name"]),
+                            spreadsheet_safe_text(item["location"]), item["crud_stock"], item["event_stock"],
+                            item["minimum_stock"], item["last_event_at"] is not None, item["last_event_at"] or "",
+                        ])
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("lista-stock-cero"))
+                elif path == "/api/items/crud-zero.csv":
+                    crud_zero_items = [item for item in list_items(db) if item["crud_stock"] == 0]
+                    crud_zero_items.sort(key=lambda item: (
+                        not normalize_search_text((item["location"] or "").strip()),
+                        normalize_search_text((item["location"] or "").strip()),
+                        item["sku"].casefold(),
+                        item["id"],
+                    ))
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow([
+                        "item_id", "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos",
+                        "stock_minimo", "tiene_movimientos", "ultimo_movimiento_utc",
+                    ])
+                    for item in crud_zero_items:
+                        writer.writerow([
+                            item["id"], spreadsheet_safe_text(item["sku"]), spreadsheet_safe_text(item["name"]),
+                            spreadsheet_safe_text(item["location"]), item["crud_stock"], item["event_stock"],
+                            item["minimum_stock"], item["last_event_at"] is not None, item["last_event_at"] or "",
+                        ])
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("lista-stock-crud-cero"))
+                elif path == "/api/items/no-minimum.csv":
+                    no_minimum_items = [item for item in list_items(db) if item["minimum_stock"] == 0]
+                    no_minimum_items.sort(key=lambda item: (
+                        not normalize_search_text((item["location"] or "").strip()),
+                        normalize_search_text((item["location"] or "").strip()),
+                        item["sku"].casefold(),
+                        item["id"],
+                    ))
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow([
+                        "item_id", "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos",
+                        "stock_minimo", "tiene_movimientos", "ultimo_movimiento_utc",
+                    ])
+                    for item in no_minimum_items:
+                        writer.writerow([
+                            item["id"], spreadsheet_safe_text(item["sku"]), spreadsheet_safe_text(item["name"]),
+                            spreadsheet_safe_text(item["location"]), item["crud_stock"], item["event_stock"],
+                            item["minimum_stock"], item["last_event_at"] is not None, item["last_event_at"] or "",
+                        ])
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("lista-sin-minimo"))
                 elif path == "/api/items/differences.csv":
+                    params = parse_qs(urlparse(self.path).query)
+                    direction = params.get("direction", [""])[0]
+                    if direction not in {"", "crud-more", "events-more"}:
+                        raise DomainError("direction debe ser crud-more o events-more")
                     different_items = [
                         item for item in list_items(db)
                         if item["crud_stock"] != item["event_stock"]
+                        and (not direction or (direction == "crud-more" and item["crud_stock"] > item["event_stock"]) or (direction == "events-more" and item["event_stock"] > item["crud_stock"]))
                     ]
                     different_items.sort(key=lambda item: (
                         -abs(item["crud_stock"] - item["event_stock"]),
@@ -1167,7 +1784,11 @@ class Handler(BaseHTTPRequestHandler):
                             spreadsheet_safe_text(item["location"]), item["crud_stock"], item["event_stock"],
                             difference, abs(difference), item["version"],
                         ])
-                    self.send_csv(output.getvalue(), csv_snapshot_filename("lista-conciliacion"))
+                    filename = {
+                        "crud-more": "lista-conciliacion-crud-mayor",
+                        "events-more": "lista-conciliacion-eventos-mayor",
+                    }.get(direction, "lista-conciliacion")
+                    self.send_csv(output.getvalue(), csv_snapshot_filename(filename))
                 elif path == "/api/locations/export.csv":
                     params = parse_qs(urlparse(self.path).query)
                     sort_order = params.get("sort", ["location"])[0]
@@ -1176,12 +1797,15 @@ class Handler(BaseHTTPRequestHandler):
                         "items": "items",
                         "crud": "crud_stock",
                         "stock": "event_stock",
+                        "zero-stock": "zero_stock_items",
+                        "crud-zero": "crud_zero_items",
                         "minimum": "minimum_stock",
+                        "no-minimum": "no_minimum_items",
                         "restock": "restock_units",
                         "differences": "difference_units",
                     }.get(sort_order, "invalid")
                     if sort_metric == "invalid":
-                        raise DomainError("sort debe ser location, items, crud, stock, minimum, restock o differences")
+                        raise DomainError("sort debe ser location, items, crud, stock, zero-stock, crud-zero, minimum, no-minimum, restock o differences")
                     location_totals = {}
                     for item in list_items(db):
                         label = (item["location"] or "").strip()
@@ -1192,7 +1816,10 @@ class Handler(BaseHTTPRequestHandler):
                                 "items": 0,
                                 "crud_stock": 0,
                                 "event_stock": 0,
+                                "zero_stock_items": 0,
+                                "crud_zero_items": 0,
                                 "minimum_stock": 0,
+                                "no_minimum_items": 0,
                                 "different_items": 0,
                                 "difference_units": 0,
                                 "low_stock_items": 0,
@@ -1202,7 +1829,13 @@ class Handler(BaseHTTPRequestHandler):
                         totals["items"] += 1
                         totals["crud_stock"] += item["crud_stock"]
                         totals["event_stock"] += item["event_stock"]
+                        if item["event_stock"] == 0:
+                            totals["zero_stock_items"] += 1
+                        if item["crud_stock"] == 0:
+                            totals["crud_zero_items"] += 1
                         totals["minimum_stock"] += item["minimum_stock"]
+                        if item["minimum_stock"] == 0:
+                            totals["no_minimum_items"] += 1
                         difference = item["crud_stock"] - item["event_stock"]
                         if difference:
                             totals["different_items"] += 1
@@ -1213,7 +1846,7 @@ class Handler(BaseHTTPRequestHandler):
                     output = io.StringIO(newline="")
                     writer = csv.writer(output)
                     writer.writerow([
-                        "ubicacion", "articulos", "stock_crud_total", "stock_eventos_total", "stock_minimo_total",
+                        "ubicacion", "articulos", "stock_crud_total", "stock_eventos_total", "articulos_stock_cero", "articulos_crud_cero", "stock_minimo_total", "articulos_sin_minimo",
                         "diferencia_neta_crud_menos_eventos", "articulos_con_diferencia",
                         "unidades_por_conciliar", "articulos_stock_bajo", "unidades_por_reponer",
                     ])
@@ -1226,7 +1859,7 @@ class Handler(BaseHTTPRequestHandler):
                     for key, totals in sorted(location_totals.items(), key=location_sort_key):
                         writer.writerow([
                             spreadsheet_safe_text(totals["label"]), totals["items"], totals["crud_stock"],
-                            totals["event_stock"], totals["minimum_stock"],
+                            totals["event_stock"], totals["zero_stock_items"], totals["crud_zero_items"], totals["minimum_stock"], totals["no_minimum_items"],
                             totals["crud_stock"] - totals["event_stock"],
                             totals["different_items"], totals["difference_units"],
                             totals["low_stock_items"], totals["restock_units"],
@@ -1236,7 +1869,10 @@ class Handler(BaseHTTPRequestHandler):
                     all_event_stock = sum(totals["event_stock"] for totals in location_totals.values())
                     all_minimum_stock = sum(totals["minimum_stock"] for totals in location_totals.values())
                     writer.writerow([
-                        "TOTAL ACTIVO", all_items, all_crud_stock, all_event_stock, all_minimum_stock,
+                        "TOTAL ACTIVO", all_items, all_crud_stock, all_event_stock,
+                        sum(totals["zero_stock_items"] for totals in location_totals.values()),
+                        sum(totals["crud_zero_items"] for totals in location_totals.values()), all_minimum_stock,
+                        sum(totals["no_minimum_items"] for totals in location_totals.values()),
                         all_crud_stock - all_event_stock,
                         sum(totals["different_items"] for totals in location_totals.values()),
                         sum(totals["difference_units"] for totals in location_totals.values()),
@@ -1249,12 +1885,31 @@ class Handler(BaseHTTPRequestHandler):
                     search_term = params.get("q", [""])[0].strip()
                     location_filter = params.get("location", [""])[0].strip()
                     location_missing = params.get("location_missing", ["false"])[0]
+                    differences_only = params.get("differences_only", ["false"])[0]
+                    low_stock_only = params.get("low_stock", ["false"])[0]
+                    no_minimum_only = params.get("no_minimum", ["false"])[0]
+                    zero_stock_only = params.get("zero_stock", ["false"])[0]
+                    no_movements_only = params.get("no_movements", ["false"])[0]
+                    difference_direction = params.get("difference_direction", [""])[0]
+                    crud_zero_only = params.get("crud_zero", ["false"])[0]
                     if len(search_term) > 120:
                         raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
                     if len(location_filter) > 80:
                         raise DomainError("La ubicación debe tener 80 caracteres como máximo")
-                    if location_missing not in {"true", "false"}:
-                        raise DomainError("location_missing debe ser true o false")
+                    boolean_filters = {
+                        "location_missing": location_missing,
+                        "differences_only": differences_only,
+                        "low_stock": low_stock_only,
+                        "no_minimum": no_minimum_only,
+                        "zero_stock": zero_stock_only,
+                        "crud_zero": crud_zero_only,
+                        "no_movements": no_movements_only,
+                    }
+                    invalid_filter = next((name for name, value in boolean_filters.items() if value not in {"true", "false"}), None)
+                    if invalid_filter:
+                        raise DomainError(f"{invalid_filter} debe ser true o false")
+                    if difference_direction not in {"", "crud-more", "events-more"}:
+                        raise DomainError("difference_direction debe ser crud-more o events-more")
                     count_items = list_items(db)
                     if search_term:
                         normalized_search = normalize_search_text(search_term)
@@ -1272,8 +1927,27 @@ class Handler(BaseHTTPRequestHandler):
                         ]
                     if location_missing == "true":
                         count_items = [item for item in count_items if not (item["location"] or "").strip()]
+                    if differences_only == "true":
+                        count_items = [item for item in count_items if item["crud_stock"] != item["event_stock"]]
+                    if difference_direction == "crud-more":
+                        count_items = [item for item in count_items if item["crud_stock"] > item["event_stock"]]
+                    elif difference_direction == "events-more":
+                        count_items = [item for item in count_items if item["event_stock"] > item["crud_stock"]]
+                    if low_stock_only == "true":
+                        count_items = [
+                            item for item in count_items
+                            if item["minimum_stock"] > 0 and item["event_stock"] < item["minimum_stock"]
+                        ]
+                    if no_minimum_only == "true":
+                        count_items = [item for item in count_items if item["minimum_stock"] == 0]
+                    if zero_stock_only == "true":
+                        count_items = [item for item in count_items if item["event_stock"] == 0]
+                    if crud_zero_only == "true":
+                        count_items = [item for item in count_items if item["crud_stock"] == 0]
+                    if no_movements_only == "true":
+                        count_items = [item for item in count_items if not item["last_event_at"]]
                     if len(count_items) > 10_000:
-                        raise DomainError("La hoja admite hasta 10.000 artículos. Filtra por búsqueda o ubicación y descarga varias hojas.")
+                        raise DomainError("La hoja admite hasta 10.000 artículos. Ajusta la búsqueda, ubicación o filtros y descarga varias hojas.")
                     count_items.sort(key=lambda item: (
                         not normalize_search_text((item["location"] or "").strip()),
                         normalize_search_text((item["location"] or "").strip()),
@@ -1293,6 +1967,251 @@ class Handler(BaseHTTPRequestHandler):
                             item["version"], item["event_stock"], item["minimum_stock"], "", "",
                         ])
                     self.send_csv(output.getvalue(), csv_snapshot_filename("hoja-recuento-fisico"))
+                elif path == "/api/items/minimum-stock-sheet.csv":
+                    params = parse_qs(urlparse(self.path).query)
+                    search_term = params.get("q", [""])[0].strip()
+                    location_filter = params.get("location", [""])[0].strip()
+                    location_missing = params.get("location_missing", ["false"])[0]
+                    differences_only = params.get("differences_only", ["false"])[0]
+                    low_stock_only = params.get("low_stock", ["false"])[0]
+                    no_minimum_only = params.get("no_minimum", ["false"])[0]
+                    zero_stock_only = params.get("zero_stock", ["false"])[0]
+                    no_movements_only = params.get("no_movements", ["false"])[0]
+                    difference_direction = params.get("difference_direction", [""])[0]
+                    crud_zero_only = params.get("crud_zero", ["false"])[0]
+                    if len(search_term) > 120:
+                        raise DomainError("La búsqueda debe tener 120 caracteres como máximo")
+                    if len(location_filter) > 80:
+                        raise DomainError("La ubicación debe tener 80 caracteres como máximo")
+                    boolean_filters = {
+                        "location_missing": location_missing,
+                        "differences_only": differences_only,
+                        "low_stock": low_stock_only,
+                        "no_minimum": no_minimum_only,
+                        "zero_stock": zero_stock_only,
+                        "crud_zero": crud_zero_only,
+                        "no_movements": no_movements_only,
+                    }
+                    invalid_filter = next((name for name, value in boolean_filters.items() if value not in {"true", "false"}), None)
+                    if invalid_filter:
+                        raise DomainError(f"{invalid_filter} debe ser true o false")
+                    if difference_direction not in {"", "crud-more", "events-more"}:
+                        raise DomainError("difference_direction debe ser crud-more o events-more")
+                    minimum_items = list_items(db)
+                    if search_term:
+                        normalized_search = normalize_search_text(search_term)
+                        minimum_items = [
+                            item for item in minimum_items
+                            if normalized_search in normalize_search_text(
+                                f"{item['name']} {item['sku']} {item['location'] or ''}"
+                            )
+                        ]
+                    if location_filter:
+                        normalized_location = normalize_search_text(location_filter)
+                        minimum_items = [
+                            item for item in minimum_items
+                            if normalize_search_text((item["location"] or "").strip()) == normalized_location
+                        ]
+                    if location_missing == "true":
+                        minimum_items = [item for item in minimum_items if not (item["location"] or "").strip()]
+                    if differences_only == "true":
+                        minimum_items = [item for item in minimum_items if item["crud_stock"] != item["event_stock"]]
+                    if difference_direction == "crud-more":
+                        minimum_items = [item for item in minimum_items if item["crud_stock"] > item["event_stock"]]
+                    elif difference_direction == "events-more":
+                        minimum_items = [item for item in minimum_items if item["event_stock"] > item["crud_stock"]]
+                    if low_stock_only == "true":
+                        minimum_items = [
+                            item for item in minimum_items
+                            if item["minimum_stock"] > 0 and item["event_stock"] < item["minimum_stock"]
+                        ]
+                    if no_minimum_only == "true":
+                        minimum_items = [item for item in minimum_items if item["minimum_stock"] == 0]
+                    if zero_stock_only == "true":
+                        minimum_items = [item for item in minimum_items if item["event_stock"] == 0]
+                    if crud_zero_only == "true":
+                        minimum_items = [item for item in minimum_items if item["crud_stock"] == 0]
+                    if no_movements_only == "true":
+                        minimum_items = [item for item in minimum_items if not item["last_event_at"]]
+                    if len(minimum_items) > 10_000:
+                        raise DomainError("La hoja de mínimos admite hasta 10.000 artículos. Ajusta la búsqueda, ubicación o filtros y descarga varias hojas.")
+                    minimum_items.sort(key=lambda item: (
+                        not normalize_search_text((item["location"] or "").strip()),
+                        normalize_search_text((item["location"] or "").strip()),
+                        item["sku"].casefold(),
+                        item["id"],
+                    ))
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow(["item_id", "codigo", "ubicacion", "stock_minimo_actual", "stock_minimo_nuevo"])
+                    for item in minimum_items:
+                        writer.writerow([
+                            item["id"], spreadsheet_safe_text(item["sku"]), spreadsheet_safe_text(item["location"]),
+                            item["minimum_stock"], "",
+                        ])
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("hoja-minimos"))
+                elif path == "/api/items/location-sheet.csv":
+                    params = parse_qs(urlparse(self.path).query)
+                    search_term = params.get("q", [""])[0].strip()
+                    location_filter = params.get("location", [""])[0].strip()
+                    location_missing = params.get("location_missing", ["false"])[0]
+                    differences_only = params.get("differences_only", ["false"])[0]
+                    low_stock_only = params.get("low_stock", ["false"])[0]
+                    no_minimum_only = params.get("no_minimum", ["false"])[0]
+                    zero_stock_only = params.get("zero_stock", ["false"])[0]
+                    no_movements_only = params.get("no_movements", ["false"])[0]
+                    difference_direction = params.get("difference_direction", [""])[0]
+                    crud_zero_only = params.get("crud_zero", ["false"])[0]
+                    if len(search_term) > 120 or len(location_filter) > 80:
+                        raise DomainError("La búsqueda o ubicación supera la longitud permitida")
+                    boolean_filters = {
+                        "location_missing": location_missing,
+                        "differences_only": differences_only,
+                        "low_stock": low_stock_only,
+                        "no_minimum": no_minimum_only,
+                        "zero_stock": zero_stock_only,
+                        "crud_zero": crud_zero_only,
+                        "no_movements": no_movements_only,
+                    }
+                    invalid_filter = next((name for name, value in boolean_filters.items() if value not in {"true", "false"}), None)
+                    if invalid_filter:
+                        raise DomainError(f"{invalid_filter} debe ser true o false")
+                    if difference_direction not in {"", "crud-more", "events-more"}:
+                        raise DomainError("difference_direction debe ser crud-more o events-more")
+                    location_items = list_items(db)
+                    if search_term:
+                        normalized_search = normalize_search_text(search_term)
+                        location_items = [
+                            item for item in location_items
+                            if normalized_search in normalize_search_text(
+                                f"{item['name']} {item['sku']} {item['location'] or ''}"
+                            )
+                        ]
+                    if location_filter:
+                        normalized_location = normalize_search_text(location_filter)
+                        location_items = [
+                            item for item in location_items
+                            if normalize_search_text((item["location"] or "").strip()) == normalized_location
+                        ]
+                    if location_missing == "true":
+                        location_items = [item for item in location_items if not (item["location"] or "").strip()]
+                    if differences_only == "true":
+                        location_items = [item for item in location_items if item["crud_stock"] != item["event_stock"]]
+                    if difference_direction == "crud-more":
+                        location_items = [item for item in location_items if item["crud_stock"] > item["event_stock"]]
+                    elif difference_direction == "events-more":
+                        location_items = [item for item in location_items if item["event_stock"] > item["crud_stock"]]
+                    if low_stock_only == "true":
+                        location_items = [
+                            item for item in location_items
+                            if item["minimum_stock"] > 0 and item["event_stock"] < item["minimum_stock"]
+                        ]
+                    if no_minimum_only == "true":
+                        location_items = [item for item in location_items if item["minimum_stock"] == 0]
+                    if zero_stock_only == "true":
+                        location_items = [item for item in location_items if item["event_stock"] == 0]
+                    if crud_zero_only == "true":
+                        location_items = [item for item in location_items if item["crud_stock"] == 0]
+                    if no_movements_only == "true":
+                        location_items = [item for item in location_items if not item["last_event_at"]]
+                    if len(location_items) > 10_000:
+                        raise DomainError("La hoja de ubicaciones admite hasta 10.000 artículos. Ajusta la búsqueda, ubicación o filtros y descarga varias hojas.")
+                    location_items.sort(key=lambda item: (
+                        not normalize_search_text((item["location"] or "").strip()),
+                        normalize_search_text((item["location"] or "").strip()),
+                        item["sku"].casefold(),
+                        item["id"],
+                    ))
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow(["item_id", "codigo", "ubicacion_actual", "ubicacion_nueva", "limpiar_ubicacion"])
+                    for item in location_items:
+                        writer.writerow([
+                            item["id"], spreadsheet_safe_text(item["sku"]),
+                            spreadsheet_safe_text(item["location"]), "", "",
+                        ])
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("hoja-ubicaciones"))
+                elif path == "/api/items/crud-stock-sheet.csv":
+                    params = parse_qs(urlparse(self.path).query)
+                    search_term = params.get("q", [""])[0].strip()
+                    location_filter = params.get("location", [""])[0].strip()
+                    location_missing = params.get("location_missing", ["false"])[0]
+                    differences_only = params.get("differences_only", ["false"])[0]
+                    low_stock_only = params.get("low_stock", ["false"])[0]
+                    no_minimum_only = params.get("no_minimum", ["false"])[0]
+                    zero_stock_only = params.get("zero_stock", ["false"])[0]
+                    no_movements_only = params.get("no_movements", ["false"])[0]
+                    difference_direction = params.get("difference_direction", [""])[0]
+                    crud_zero_only = params.get("crud_zero", ["false"])[0]
+                    if len(search_term) > 120 or len(location_filter) > 80:
+                        raise DomainError("La búsqueda o ubicación supera la longitud permitida")
+                    boolean_filters = {
+                        "location_missing": location_missing,
+                        "differences_only": differences_only,
+                        "low_stock": low_stock_only,
+                        "no_minimum": no_minimum_only,
+                        "zero_stock": zero_stock_only,
+                        "crud_zero": crud_zero_only,
+                        "no_movements": no_movements_only,
+                    }
+                    invalid_filter = next((name for name, value in boolean_filters.items() if value not in {"true", "false"}), None)
+                    if invalid_filter:
+                        raise DomainError(f"{invalid_filter} debe ser true o false")
+                    if difference_direction not in {"", "crud-more", "events-more"}:
+                        raise DomainError("difference_direction debe ser crud-more o events-more")
+                    crud_items = list_items(db)
+                    if search_term:
+                        normalized_search = normalize_search_text(search_term)
+                        crud_items = [
+                            item for item in crud_items
+                            if normalized_search in normalize_search_text(
+                                f"{item['name']} {item['sku']} {item['location'] or ''}"
+                            )
+                        ]
+                    if location_filter:
+                        normalized_location = normalize_search_text(location_filter)
+                        crud_items = [
+                            item for item in crud_items
+                            if normalize_search_text((item["location"] or "").strip()) == normalized_location
+                        ]
+                    if location_missing == "true":
+                        crud_items = [item for item in crud_items if not (item["location"] or "").strip()]
+                    if differences_only == "true":
+                        crud_items = [item for item in crud_items if item["crud_stock"] != item["event_stock"]]
+                    if difference_direction == "crud-more":
+                        crud_items = [item for item in crud_items if item["crud_stock"] > item["event_stock"]]
+                    elif difference_direction == "events-more":
+                        crud_items = [item for item in crud_items if item["event_stock"] > item["crud_stock"]]
+                    if low_stock_only == "true":
+                        crud_items = [
+                            item for item in crud_items
+                            if item["minimum_stock"] > 0 and item["event_stock"] < item["minimum_stock"]
+                        ]
+                    if no_minimum_only == "true":
+                        crud_items = [item for item in crud_items if item["minimum_stock"] == 0]
+                    if zero_stock_only == "true":
+                        crud_items = [item for item in crud_items if item["event_stock"] == 0]
+                    if crud_zero_only == "true":
+                        crud_items = [item for item in crud_items if item["crud_stock"] == 0]
+                    if no_movements_only == "true":
+                        crud_items = [item for item in crud_items if not item["last_event_at"]]
+                    if len(crud_items) > 10_000:
+                        raise DomainError("La hoja de stock CRUD admite hasta 10.000 artículos. Ajusta la búsqueda, ubicación o filtros y descarga varias hojas.")
+                    crud_items.sort(key=lambda item: (
+                        not normalize_search_text((item["location"] or "").strip()),
+                        normalize_search_text((item["location"] or "").strip()),
+                        item["sku"].casefold(),
+                        item["id"],
+                    ))
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow(["item_id", "codigo", "ubicacion", "stock_crud_actual", "stock_crud_nuevo"])
+                    for item in crud_items:
+                        writer.writerow([
+                            item["id"], spreadsheet_safe_text(item["sku"]), spreadsheet_safe_text(item["location"]),
+                            item["crud_stock"], "",
+                        ])
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("hoja-stock-crud"))
                 elif path == "/api/items/template.csv":
                     output = io.StringIO(newline="")
                     csv.writer(output).writerow([
@@ -1365,6 +2284,54 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(200, {"status": "ok"})
                 elif path == "/api/projection/status":
                     self.send_json(200, audit_projection(db))
+                elif path == "/api/projection/export.csv":
+                    audit = audit_projection(db)
+                    output = io.StringIO(newline="")
+                    writer = csv.writer(output)
+                    writer.writerow([
+                        "estado_auditoria", "articulos_comprobados", "incidencias", "proyeccion_reconstruible",
+                        "item_id", "codigo", "articulo",
+                        "stock_proyectado", "stock_reproducido", "version_proyectada", "version_reproducida",
+                        "eventos_reproducidos", "primera_version_evento", "ultima_version_evento",
+                        "secuencia_valida", "primer_evento_version_incorrecta", "version_esperada_en_evento",
+                        "version_observada_en_evento", "eventos_validos", "primer_evento_invalido",
+                        "motivo_evento_invalido", "saldo_reproducido_evento_invalido", "objetivo_evento_invalido",
+                        "saldo_historial_no_negativo", "primer_evento_saldo_negativo",
+                        "saldo_tras_primer_negativo", "version_evento_saldo_negativo",
+                        "proyeccion_coincide", "proyeccion_ausente",
+                    ])
+                    status = "consistente" if audit["consistent"] else "inconsistente"
+                    rows = audit["mismatches"] or [None]
+                    for mismatch in rows:
+                        writer.writerow([
+                            status, audit["items_checked"], audit["mismatch_count"], audit["repairable"],
+                            "" if mismatch is None else mismatch["item_id"],
+                            "" if mismatch is None else spreadsheet_safe_text(mismatch["sku"]),
+                            "" if mismatch is None else spreadsheet_safe_text(mismatch["name"]),
+                            "" if mismatch is None else mismatch["projected_stock"],
+                            "" if mismatch is None else mismatch["replayed_stock"],
+                            "" if mismatch is None else mismatch["projected_version"],
+                            "" if mismatch is None else mismatch["replayed_version"],
+                            "" if mismatch is None else mismatch["replayed_event_count"],
+                            "" if mismatch is None else mismatch["first_event_version"],
+                            "" if mismatch is None else mismatch["last_event_version"],
+                            "" if mismatch is None else mismatch["version_sequence_valid"],
+                            "" if mismatch is None or mismatch["invalid_version_event"] is None else mismatch["invalid_version_event"]["event_id"],
+                            "" if mismatch is None or mismatch["invalid_version_event"] is None else mismatch["invalid_version_event"]["expected_version"],
+                            "" if mismatch is None or mismatch["invalid_version_event"] is None else mismatch["invalid_version_event"]["actual_version"],
+                            "" if mismatch is None else mismatch["event_semantics_valid"],
+                            "" if mismatch is None or mismatch["invalid_event_semantics"] is None else mismatch["invalid_event_semantics"]["event_id"],
+                            "" if mismatch is None or mismatch["invalid_event_semantics"] is None else mismatch["invalid_event_semantics"]["reason"],
+                            "" if mismatch is None or mismatch["invalid_event_semantics"] is None else mismatch["invalid_event_semantics"]["stock_after"],
+                            "" if mismatch is None or mismatch["invalid_event_semantics"] is None else mismatch["invalid_event_semantics"]["target_stock"] if mismatch["invalid_event_semantics"]["target_stock"] is not None else "",
+                            "" if mismatch is None else mismatch["balance_sequence_valid"],
+                            "" if mismatch is None or mismatch["negative_balance_event"] is None else mismatch["negative_balance_event"]["event_id"],
+                            "" if mismatch is None or mismatch["negative_balance_event"] is None else mismatch["negative_balance_event"]["stock_after"],
+                            "" if mismatch is None or mismatch["negative_balance_event"] is None else mismatch["negative_balance_event"]["version"],
+                            "" if mismatch is None else not mismatch["projection_mismatch"],
+                            "" if mismatch is None else mismatch["missing_projection"],
+                        ])
+                    self.send_csv(output.getvalue(), csv_snapshot_filename("auditoria-proyeccion"))
                 elif path == "/api/items":
                     params = parse_qs(urlparse(self.path).query)
                     include_archived = params.get("include_archived", ["false"])[0]
@@ -1487,21 +2454,45 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         item_import_paths = {"/api/items/import.csv", "/api/items/import.csv/preview"}
         count_sheet_paths = {"/api/items/count-sheet/import", "/api/items/count-sheet/preview"}
-        if path in item_import_paths | count_sheet_paths:
+        minimum_stock_paths = {"/api/items/minimum-stock/import", "/api/items/minimum-stock/preview"}
+        location_sheet_paths = {"/api/items/location-sheet/import", "/api/items/location-sheet/preview"}
+        crud_stock_paths = {"/api/items/crud-stock/import", "/api/items/crud-stock/preview"}
+        if path in item_import_paths | count_sheet_paths | minimum_stock_paths | location_sheet_paths | crud_stock_paths:
             try:
                 is_count_sheet = path in count_sheet_paths
-                content = self.body_csv(10_000_000 if is_count_sheet else 1_000_000)
+                is_minimum_sheet = path in minimum_stock_paths
+                is_location_sheet = path in location_sheet_paths
+                is_crud_stock_sheet = path in crud_stock_paths
+                content = self.body_csv(10_000_000 if is_count_sheet or is_minimum_sheet or is_location_sheet or is_crud_stock_sheet else 1_000_000)
                 with connect() as db:
                     if path.endswith("/preview"):
-                        preview = preview_count_sheet(db, content) if is_count_sheet else preview_items_csv(db, content)
+                        preview = (
+                            preview_count_sheet(db, content) if is_count_sheet else
+                            preview_minimum_stock_sheet(db, content) if is_minimum_sheet else
+                            preview_location_sheet(db, content) if is_location_sheet else
+                            preview_crud_stock_sheet(db, content) if is_crud_stock_sheet else
+                            preview_items_csv(db, content)
+                        )
                         self.send_json(200, preview)
                     else:
-                        result = import_count_sheet(db, content) if is_count_sheet else import_items_csv(db, content)
-                        self.send_json(200 if is_count_sheet else 201, result)
+                        result = (
+                            import_count_sheet(db, content) if is_count_sheet else
+                            import_minimum_stock_sheet(db, content) if is_minimum_sheet else
+                            import_location_sheet(db, content) if is_location_sheet else
+                            import_crud_stock_sheet(db, content) if is_crud_stock_sheet else
+                            import_items_csv(db, content)
+                        )
+                        self.send_json(201 if not is_count_sheet and not is_minimum_sheet and not is_location_sheet and not is_crud_stock_sheet else 200, result)
             except DomainError as error:
                 self.send_json(error.status, {"error": str(error)})
             except sqlite3.IntegrityError:
-                message = "La hoja de recuento entra en conflicto con movimientos existentes" if is_count_sheet else "El CSV entra en conflicto con los artículos existentes"
+                message = (
+                    "La hoja de recuento entra en conflicto con movimientos existentes" if is_count_sheet else
+                    "La hoja de mínimos entra en conflicto con los artículos existentes" if is_minimum_sheet else
+                    "La hoja de ubicaciones entra en conflicto con los artículos existentes" if is_location_sheet else
+                    "La hoja de stock CRUD entra en conflicto con los artículos existentes" if is_crud_stock_sheet else
+                    "El CSV entra en conflicto con los artículos existentes"
+                )
                 self.send_json(409, {"error": message})
             except sqlite3.OperationalError as error:
                 if not is_database_busy(error):
@@ -1613,22 +2604,26 @@ class Handler(BaseHTTPRequestHandler):
                     raise DomainError("archived debe ser true o false")
                 value = now() if archived else None
                 column = "archived_at"
+                expected_key = None
             elif location_match:
                 location = data.get("location")
                 if not isinstance(location, str) or len(location.strip()) > 80:
                     raise DomainError("La ubicación debe tener 80 caracteres como máximo")
                 value = location.strip()
                 column = "location"
+                expected_key = "expected_location"
             elif minimum_match:
                 stock = data.get("minimum_stock")
                 column = "minimum_stock"
                 message = "El stock mínimo debe ser un entero igual o mayor que cero"
                 value = stock
+                expected_key = "expected_minimum_stock"
             else:
                 stock = data.get("stock")
                 column = "crud_stock"
                 message = "El stock debe ser un entero igual o mayor que cero"
                 value = stock
+                expected_key = "expected_stock"
             if not location_match and not archive_match and (
                 isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_SAFE_INTEGER
             ):
@@ -1638,6 +2633,17 @@ class Handler(BaseHTTPRequestHandler):
                 item = item_or_404(db, item_id)
                 if item["archived_at"] is not None and not archive_match:
                     raise DomainError("El artículo está archivado; restáuralo antes de modificarlo", 409)
+                if expected_key and expected_key in data:
+                    expected_value = data[expected_key]
+                    current_value = item[column]
+                    valid_expected = (
+                        isinstance(expected_value, str) if location_match else
+                        isinstance(expected_value, int) and not isinstance(expected_value, bool)
+                    )
+                    if not valid_expected:
+                        raise DomainError(f"{expected_key} no es válido")
+                    if expected_value != current_value:
+                        raise DomainError("El dato cambió en otra sesión. Se actualizó el catálogo; revisa el valor antes de volver a guardar.", 409)
                 db.execute(f"UPDATE items SET {column}=? WHERE id=?", (value, item_id))
                 db.commit()
                 self.send_json(200, {"item": get_item(db, item_id)})

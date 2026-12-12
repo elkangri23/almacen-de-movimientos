@@ -36,26 +36,37 @@
     </section>
     <aside class="projection-warning" id="projection-warning" role="status" hidden>
       <span id="projection-warning-text"></span>
+      <a class="button button-quiet" id="projection-export-csv" href="/api/projection/export.csv" hidden>Descargar informe CSV</a>
+      <button class="button button-quiet" id="projection-problem-event" type="button" data-event-details="" hidden>Abrir movimiento con saldo negativo</button>
       <button class="button button-quiet" id="projection-repair" type="button">Reconstruir proyección →</button>
     </aside>
 
     <section class="workspace">
       <div class="section-heading">
         <div><div class="eyebrow">01 / INVENTARIO</div><h2 id="inventory-heading" tabindex="-1">Artículos</h2></div>
-        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><button class="button button-quiet" id="refresh-data-button" type="button">↻ Actualizar datos</button><span id="data-refresh-status" class="data-refresh-status" role="status" aria-live="polite">Consultando…</span><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="import-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="difference-export-csv" href="/api/items/differences.csv" hidden>Lista de conciliación CSV</a><a class="button button-quiet" id="restock-export-csv" href="/api/items/restock.csv" hidden>Lista de reposición CSV</a><button class="button button-quiet" id="location-summary-button" type="button" hidden>Ver resumen por ubicación</button><a class="button button-quiet" id="location-summary-export-csv" href="/api/locations/export.csv" hidden>Resumen de ubicaciones CSV</a><a class="button button-quiet" id="count-sheet-export-csv" href="/api/items/count-sheet.csv" hidden>Hoja de recuento CSV</a><span id="count-sheet-limit-note" class="data-refresh-status" role="status" aria-live="polite" hidden></span><label class="button button-quiet import-csv-button" id="count-sheet-import-label" for="count-sheet-import" hidden>Importar recuento CSV<input id="count-sheet-import" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="count-sheet-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a><a class="button button-quiet" href="/api/backup.sqlite">Copia de seguridad SQLite</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
+        <div class="inventory-actions"><button class="button button-quiet" id="demo-seed" hidden>↓ Cargar ejemplo</button><button class="button button-quiet" id="refresh-data-button" type="button">↻ Actualizar datos</button><span id="data-refresh-status" class="data-refresh-status" role="status" aria-live="polite">Consultando…</span><details class="inventory-tools-menu"><summary class="button button-quiet inventory-tools-toggle">Herramientas CSV</summary><div class="inventory-csv-tools"><a class="button button-quiet" href="/api/items/template.csv">Plantilla CSV</a><label class="button button-quiet import-csv-button" for="import-items-csv">Importar CSV<input id="import-items-csv" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="import-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="difference-export-csv" href="/api/items/differences.csv" hidden>Lista de conciliación CSV</a><a class="button button-quiet" id="crud-more-export-csv" href="/api/items/differences.csv?direction=crud-more" hidden>CRUD mayor que eventos CSV</a><a class="button button-quiet" id="events-more-export-csv" href="/api/items/differences.csv?direction=events-more" hidden>Eventos mayores que CRUD CSV</a><a class="button button-quiet" id="restock-export-csv" href="/api/items/restock.csv" hidden>Lista de reposición CSV</a><a class="button button-quiet" id="zero-stock-export-csv" href="/api/items/zero-stock.csv" hidden>Lista de stock cero CSV</a><a class="button button-quiet" id="crud-zero-export-csv" href="/api/items/crud-zero.csv" hidden>Lista de stock CRUD cero CSV</a><a class="button button-quiet" id="no-minimum-export-csv" href="/api/items/no-minimum.csv" hidden>Lista sin mínimo CSV</a><a class="button button-quiet" id="minimum-stock-sheet-export-csv" href="/api/items/minimum-stock-sheet.csv" hidden>Hoja de mínimos CSV</a><label class="button button-quiet import-csv-button" id="minimum-stock-import-label" for="minimum-stock-import" hidden>Importar mínimos CSV<input id="minimum-stock-import" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="minimum-stock-sheet-status" class="visually-hidden" role="status" aria-live="polite"></span><span id="minimum-stock-sheet-limit-note" class="data-refresh-status" role="status" aria-live="polite" hidden></span><a class="button button-quiet" id="location-sheet-export-csv" href="/api/items/location-sheet.csv" hidden>Hoja de ubicaciones CSV</a><label class="button button-quiet import-csv-button" id="location-sheet-import-label" for="location-sheet-import" hidden>Importar ubicaciones CSV<input id="location-sheet-import" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="location-sheet-status" class="visually-hidden" role="status" aria-live="polite"></span><span id="location-sheet-limit-note" class="data-refresh-status" role="status" aria-live="polite" hidden></span><a class="button button-quiet" id="crud-stock-sheet-export-csv" href="/api/items/crud-stock-sheet.csv" hidden>Hoja stock CRUD CSV</a><label class="button button-quiet import-csv-button" id="crud-stock-sheet-import-label" for="crud-stock-sheet-import" hidden>Importar stock CRUD CSV<input id="crud-stock-sheet-import" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="crud-stock-sheet-status" class="visually-hidden" role="status" aria-live="polite"></span><span id="crud-stock-sheet-limit-note" class="data-refresh-status" role="status" aria-live="polite" hidden></span><a class="button button-quiet" id="location-summary-export-csv" href="/api/locations/export.csv" hidden>Resumen de ubicaciones CSV</a><a class="button button-quiet" id="count-sheet-export-csv" href="/api/items/count-sheet.csv" hidden>Hoja de recuento CSV</a><span id="count-sheet-limit-note" class="data-refresh-status" role="status" aria-live="polite" hidden></span><label class="button button-quiet import-csv-button" id="count-sheet-import-label" for="count-sheet-import" hidden>Importar recuento CSV<input id="count-sheet-import" class="visually-hidden" type="file" accept=".csv,text/csv"></label><span id="count-sheet-status" class="visually-hidden" role="status" aria-live="polite"></span><a class="button button-quiet" id="inventory-export-csv" href="/api/items/export.csv">Exportar comparación CSV</a></div></details><button class="button button-quiet" id="location-summary-button" type="button" hidden>Ver resumen por ubicación</button><a class="button button-quiet" href="/api/backup.sqlite">Copia de seguridad SQLite</a><button class="button button-dark" id="new-item-button">＋ Nuevo artículo</button></div>
       </div>
       <div class="inventory-filters">
         <label class="inventory-search-label">BUSCAR <kbd class="inventory-shortcut-key" aria-hidden="true">/</kbd><input id="inventory-search" type="search" maxlength="120" placeholder="Nombre, código o ubicación" aria-label="Buscar artículos por nombre, código o ubicación" aria-keyshortcuts="/ Escape"></label>
         <label class="inventory-sort-label">UBICACIÓN<select id="inventory-location-filter"><option value="">Todas</option></select></label>
-        <label class="inventory-sort-label">ORDENAR<select id="inventory-sort"><option value="name">Nombre A–Z</option><option value="sku">Código A–Z</option><option value="location">Ubicación A–Z</option><option value="low-stock">Stock bajo primero</option><option value="stock-asc">Menos unidades</option><option value="stock-desc">Más unidades</option><option value="difference">Mayor diferencia</option><option value="activity">Último movimiento reciente</option><option value="archived">Archivo más reciente</option></select></label>
+        <label class="inventory-sort-label">ORDENAR<select id="inventory-sort"><option value="name">Nombre A–Z</option><option value="sku">Código A–Z</option><option value="location">Ubicación A–Z</option><option value="low-stock">Stock bajo primero</option><option value="stock-asc">Menos unidades</option><option value="stock-desc">Más unidades</option><option value="crud-asc">CRUD menor primero</option><option value="crud-desc">CRUD mayor primero</option><option value="minimum-asc">Mínimo menor primero</option><option value="minimum-desc">Mínimo mayor primero</option><option value="crud-excess">CRUD por encima</option><option value="events-excess">Eventos por encima</option><option value="difference">Mayor diferencia absoluta</option><option value="activity">Último movimiento reciente</option><option value="archived">Archivo más reciente</option></select></label>
         <label class="inventory-differences-label"><input id="inventory-differences-only" type="checkbox"> Solo con diferencias</label>
+        <label class="inventory-sort-label">SENTIDO DE DIFERENCIA<select id="inventory-difference-direction"><option value="">Cualquier sentido</option><option value="crud-more">CRUD por encima</option><option value="events-more">Eventos por encima</option></select></label>
         <label class="inventory-differences-label"><input id="inventory-low-stock-only" type="checkbox"> Solo stock bajo</label>
+        <label class="inventory-differences-label" id="inventory-no-minimum-label"><input id="inventory-no-minimum-only" type="checkbox"> Sin mínimo <span id="inventory-no-minimum-count">(0)</span></label>
+        <label class="inventory-differences-label" id="inventory-zero-stock-label"><input id="inventory-zero-stock-only" type="checkbox"> Stock eventos 0 <span id="inventory-zero-stock-count">(0)</span></label>
+        <label class="inventory-differences-label" id="inventory-crud-zero-label"><input id="inventory-crud-zero-only" type="checkbox"> Stock CRUD 0 <span id="inventory-crud-zero-count">(0)</span></label>
         <label class="inventory-differences-label" id="inventory-no-movements-label"><input id="inventory-no-movements-only" type="checkbox"> Sin movimientos <span id="inventory-no-movements-count">(0)</span></label>
         <label class="inventory-differences-label" id="archived-items-filter-label" hidden><input id="show-archived-items" type="checkbox"> Ver archivados <span id="archived-item-count">(0)</span></label>
         <button class="text-button inventory-clear-button" id="clear-inventory-filters" type="button" hidden>Limpiar filtros</button>
+        <button class="text-button inventory-clear-button" id="share-inventory-view" type="button">Copiar enlace de esta vista</button>
         <span id="inventory-result-count" class="inventory-result-count" aria-live="polite"></span>
       </div>
       <p class="archive-note" id="archive-note" hidden>Artículos archivados: consulta su historial o restáuralos para volver a operar.</p>
+      <div class="archive-note" id="inventory-conflict-panel" role="status" aria-live="polite" hidden>
+        <span id="inventory-conflict-message"></span>
+        <button class="button button-quiet" id="inventory-conflict-reapply" type="button">Revisar y reaplicar</button>
+      </div>
 
       <div class="comparison-labels"><span>REFERENCIA CRUD <small>stock editable</small></span><span class="versus">↔</span><span>REGISTRO DE EVENTOS <small>stock derivado</small></span></div>
       <div class="inventory-table-wrap">
@@ -107,6 +118,8 @@
       <label class="field">NOMBRE<input name="name" maxlength="120" aria-describedby="item-name-count" placeholder="p. ej. Café en grano" required><small class="character-count" id="item-name-count">0 / 120</small></label>
       <label class="field" id="item-location-field">UBICACIÓN<input name="location" maxlength="80" aria-describedby="item-location-count" placeholder="p. ej. A-01"><small class="character-count" id="item-location-count">0 / 80</small></label>
       <label class="field" id="item-minimum-field">STOCK MÍNIMO<input name="minimum_stock" type="number" min="0" max="9007199254740991" step="1" value="0" required></label>
+      <p class="import-preview-hint" id="item-conflict-note" role="status" aria-live="polite" hidden></p>
+      <button class="button button-quiet" type="button" id="reload-item-latest" hidden>Cargar valores actuales</button>
       <div class="dialog-actions"><button class="button button-quiet" type="button" id="cancel-item">Cancelar</button><button class="button button-dark" id="save-item" type="submit">Crear artículo</button></div>
     </form>
   </dialog>
@@ -143,6 +156,54 @@
       <div class="dialog-actions"><button class="button button-quiet" id="cancel-count-sheet-preview" type="button">Cancelar</button><button class="button button-dark" id="confirm-count-sheet-import" type="button">Registrar ajustes</button></div>
     </div>
   </dialog>
+  <dialog id="minimum-stock-preview-dialog" aria-labelledby="minimum-stock-preview-title">
+    <div class="dialog-card import-preview-card">
+      <button class="dialog-close" id="close-minimum-stock-preview" type="button" aria-label="Cerrar vista previa de mínimos">×</button>
+      <div class="eyebrow">VISTA PREVIA DE MÍNIMOS</div>
+      <h2 id="minimum-stock-preview-title">Revisar nuevos mínimos</h2>
+      <p id="minimum-stock-preview-summary" class="import-preview-summary" aria-live="polite"></p>
+      <p id="minimum-stock-preview-hint" class="import-preview-hint"></p>
+      <div class="import-preview-table-wrap">
+        <table class="import-preview-table">
+          <thead><tr><th>UBICACIÓN</th><th>CÓDIGO</th><th>ARTÍCULO</th><th>MÍNIMO ACTUAL</th><th>NUEVO MÍNIMO</th><th>ESTADO</th></tr></thead>
+          <tbody id="minimum-stock-preview-rows"></tbody>
+        </table>
+      </div>
+      <div class="dialog-actions"><button class="button button-quiet" id="cancel-minimum-stock-preview" type="button">Cancelar</button><button class="button button-dark" id="confirm-minimum-stock-import" type="button">Actualizar mínimos</button></div>
+    </div>
+  </dialog>
+  <dialog id="location-sheet-preview-dialog" aria-labelledby="location-sheet-preview-title">
+    <div class="dialog-card import-preview-card">
+      <button class="dialog-close" id="close-location-sheet-preview" type="button" aria-label="Cerrar vista previa de ubicaciones">×</button>
+      <div class="eyebrow">VISTA PREVIA DE UBICACIONES</div>
+      <h2 id="location-sheet-preview-title">Revisar cambios de ubicación</h2>
+      <p id="location-sheet-preview-summary" class="import-preview-summary" aria-live="polite"></p>
+      <p id="location-sheet-preview-hint" class="import-preview-hint"></p>
+      <div class="import-preview-table-wrap">
+        <table class="import-preview-table">
+          <thead><tr><th>CÓDIGO</th><th>ARTÍCULO</th><th>UBICACIÓN ACTUAL</th><th>NUEVA UBICACIÓN</th><th>ESTADO</th></tr></thead>
+          <tbody id="location-sheet-preview-rows"></tbody>
+        </table>
+      </div>
+      <div class="dialog-actions"><button class="button button-quiet" id="cancel-location-sheet-preview" type="button">Cancelar</button><button class="button button-dark" id="confirm-location-sheet-import" type="button">Actualizar ubicaciones</button></div>
+    </div>
+  </dialog>
+  <dialog id="crud-stock-sheet-preview-dialog" aria-labelledby="crud-stock-sheet-preview-title">
+    <div class="dialog-card import-preview-card">
+      <button class="dialog-close" id="close-crud-stock-sheet-preview" type="button" aria-label="Cerrar vista previa del stock CRUD">×</button>
+      <div class="eyebrow">VISTA PREVIA DE STOCK CRUD</div>
+      <h2 id="crud-stock-sheet-preview-title">Revisar actualización de referencia</h2>
+      <p id="crud-stock-sheet-preview-summary" class="import-preview-summary" aria-live="polite"></p>
+      <p id="crud-stock-sheet-preview-hint" class="import-preview-hint"></p>
+      <div class="import-preview-table-wrap">
+        <table class="import-preview-table">
+          <thead><tr><th>UBICACIÓN</th><th>CÓDIGO</th><th>ARTÍCULO</th><th>CRUD ACTUAL</th><th>CRUD NUEVO</th><th>ESTADO</th></tr></thead>
+          <tbody id="crud-stock-sheet-preview-rows"></tbody>
+        </table>
+      </div>
+      <div class="dialog-actions"><button class="button button-quiet" id="cancel-crud-stock-sheet-preview" type="button">Cancelar</button><button class="button button-dark" id="confirm-crud-stock-sheet-import" type="button">Actualizar stock CRUD</button></div>
+    </div>
+  </dialog>
   <dialog id="event-dialog" aria-labelledby="event-detail-title">
     <div class="dialog-card event-dialog-card">
       <button class="dialog-close" type="button" data-close-event-dialog aria-label="Cerrar">×</button>
@@ -159,7 +220,7 @@
         <div><dt>FECHA Y HORA</dt><dd id="event-detail-date"></dd></div>
         <div><dt>MOTIVO</dt><dd id="event-detail-reason"></dd></div>
         <div id="event-detail-target-row"><dt>STOCK OBJETIVO</dt><dd id="event-detail-target"></dd></div>
-        <div class="event-detail-full-id"><dt>UUID</dt><dd id="event-detail-id"></dd></div>
+        <div class="event-detail-full-id"><dt>UUID</dt><dd id="event-detail-id"></dd><button class="button button-quiet" id="copy-event-detail-id" type="button">Copiar UUID</button></div>
       </dl>
       <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-event-dialog>Cerrar</button></div>
     </div>
@@ -170,10 +231,10 @@
       <div class="eyebrow">RESUMEN DE EXISTENCIAS</div>
       <h2 id="location-summary-title">Stock por ubicación</h2>
       <p class="import-preview-summary">Totales de artículos activos. Las ubicaciones se agrupan sin distinguir mayúsculas ni tildes.</p>
-      <label class="filter-label location-summary-sort-label">ORDENAR<select id="location-summary-sort"><option value="location">Ubicación A–Z</option><option value="items">Más artículos</option><option value="crud">Más stock CRUD</option><option value="stock">Más unidades según eventos</option><option value="minimum">Más stock mínimo</option><option value="restock">Más por reponer</option><option value="differences">Más por conciliar</option></select></label>
+      <label class="filter-label location-summary-sort-label">ORDENAR<select id="location-summary-sort"><option value="location">Ubicación A–Z</option><option value="items">Más artículos</option><option value="crud">Más stock CRUD</option><option value="stock">Más unidades según eventos</option><option value="zero-stock">Más artículos sin stock</option><option value="crud-zero">Más artículos con CRUD 0</option><option value="minimum">Más stock mínimo</option><option value="no-minimum">Más artículos sin mínimo</option><option value="restock">Más por reponer</option><option value="differences">Más por conciliar</option></select></label>
       <div class="location-summary-table-wrap">
         <table class="import-preview-table location-summary-table">
-          <thead><tr><th id="location-summary-sort-location">UBICACIÓN</th><th id="location-summary-sort-items">ARTÍCULOS</th><th id="location-summary-sort-crud">CRUD</th><th id="location-summary-sort-stock">EVENTOS</th><th id="location-summary-sort-minimum">MÍNIMO</th><th>DIFERENCIA NETA</th><th>CON DIFERENCIAS</th><th id="location-summary-sort-differences">POR CONCILIAR</th><th>BAJO MÍNIMO</th><th id="location-summary-sort-restock">POR REPONER</th></tr></thead>
+          <thead><tr><th id="location-summary-sort-location">UBICACIÓN</th><th id="location-summary-sort-items">ARTÍCULOS</th><th id="location-summary-sort-crud">CRUD</th><th id="location-summary-sort-stock">EVENTOS</th><th id="location-summary-sort-zero-stock">EVENTOS 0</th><th id="location-summary-sort-crud-zero">CRUD 0</th><th id="location-summary-sort-minimum">MÍNIMO</th><th id="location-summary-sort-no-minimum">SIN MÍNIMO</th><th>DIFERENCIA NETA</th><th>CON DIFERENCIAS</th><th id="location-summary-sort-differences">POR CONCILIAR</th><th>BAJO MÍNIMO</th><th id="location-summary-sort-restock">POR REPONER</th></tr></thead>
           <tbody id="location-summary-rows"></tbody>
           <tfoot id="location-summary-total"></tfoot>
         </table>

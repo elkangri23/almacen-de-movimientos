@@ -10,8 +10,12 @@ let historySearchTimer;
 let historyRequestId = 0;
 let resolveImportPreview;
 let resolveCountSheetPreview;
+let resolveMinimumStockPreview;
+let resolveLocationSheetPreview;
+let resolveCrudStockSheetPreview;
 let countSheetImportActive = false;
 let pendingInventoryUpdates = 0;
+let pendingInlineConflict = null;
 let manualRefreshActive = false;
 let dataRefreshRequestId = 0;
 let pendingDataRefreshes = 0;
@@ -32,7 +36,7 @@ function restoreInventoryView() {
     const saved = JSON.parse(localStorage.getItem(inventoryViewKey) || "null");
     if (!saved || typeof saved !== "object") return;
     if (typeof saved.search === "string") $("#inventory-search").value = saved.search.slice(0, 120);
-    if (["location", "items", "crud", "stock", "minimum", "restock", "differences"].includes(saved.locationSummarySort)) $("#location-summary-sort").value = saved.locationSummarySort;
+    if (["location", "items", "crud", "stock", "zero-stock", "crud-zero", "minimum", "no-minimum", "restock", "differences"].includes(saved.locationSummarySort)) $("#location-summary-sort").value = saved.locationSummarySort;
     if (typeof saved.location === "string") {
       const savedLocation = saved.location.slice(0, 85);
       if (saved.locationFilterVersion === 2) {
@@ -41,12 +45,66 @@ function restoreInventoryView() {
         pendingInventoryLocationFilter = savedLocation ? `loc:${normalizeText(savedLocation)}` : "";
       }
     }
-    if (["name", "sku", "location", "low-stock", "stock-asc", "stock-desc", "difference", "activity", "archived"].includes(saved.sort)) $("#inventory-sort").value = saved.sort;
+    if (["name", "sku", "location", "low-stock", "stock-asc", "stock-desc", "crud-asc", "crud-desc", "minimum-asc", "minimum-desc", "crud-excess", "events-excess", "difference", "activity", "archived"].includes(saved.sort)) $("#inventory-sort").value = saved.sort;
     if (typeof saved.differencesOnly === "boolean") $("#inventory-differences-only").checked = saved.differencesOnly;
+    if (["", "crud-more", "events-more"].includes(saved.differenceDirection)) $("#inventory-difference-direction").value = saved.differenceDirection;
     if (typeof saved.lowStockOnly === "boolean") $("#inventory-low-stock-only").checked = saved.lowStockOnly;
+    if (typeof saved.noMinimumOnly === "boolean") $("#inventory-no-minimum-only").checked = saved.noMinimumOnly;
+    if (typeof saved.zeroStockOnly === "boolean") $("#inventory-zero-stock-only").checked = saved.zeroStockOnly;
+    if (typeof saved.crudZeroOnly === "boolean") $("#inventory-crud-zero-only").checked = saved.crudZeroOnly;
     if (typeof saved.noMovementsOnly === "boolean") $("#inventory-no-movements-only").checked = saved.noMovementsOnly;
     if (typeof saved.showArchived === "boolean") $("#show-archived-items").checked = saved.showArchived;
   } catch { /* La vista funciona también si el almacenamiento local está bloqueado. */ }
+}
+
+function restoreSharedInventoryView() {
+  const params = new URLSearchParams(window.location.search);
+  if (![...params.keys()].some((key) => key.startsWith("inv_"))) return;
+  if (params.has("inv_q")) $("#inventory-search").value = params.get("inv_q").slice(0, 120);
+  if (params.has("inv_location")) {
+    const sharedLocation = params.get("inv_location").slice(0, 85);
+    pendingInventoryLocationFilter = sharedLocation === "missing" || sharedLocation.startsWith("loc:") ? sharedLocation : "";
+  }
+  const validSorts = ["name", "sku", "location", "low-stock", "stock-asc", "stock-desc", "crud-asc", "crud-desc", "minimum-asc", "minimum-desc", "crud-excess", "events-excess", "difference", "activity", "archived"];
+  const sort = params.get("inv_sort");
+  if (validSorts.includes(sort)) $("#inventory-sort").value = sort;
+  const differenceDirection = params.get("inv_difference_direction");
+  if (["", "crud-more", "events-more"].includes(differenceDirection)) $("#inventory-difference-direction").value = differenceDirection;
+  for (const [key, selector] of [
+    ["inv_differences_only", "#inventory-differences-only"],
+    ["inv_low_stock", "#inventory-low-stock-only"],
+    ["inv_no_minimum", "#inventory-no-minimum-only"],
+    ["inv_zero_stock", "#inventory-zero-stock-only"],
+    ["inv_crud_zero", "#inventory-crud-zero-only"],
+    ["inv_no_movements", "#inventory-no-movements-only"],
+    ["inv_archived", "#show-archived-items"],
+  ]) {
+    if (params.has(key)) $(selector).checked = params.get(key) === "true";
+  }
+}
+
+function shareInventoryView() {
+  const url = new URL(window.location.href);
+  for (const key of [...url.searchParams.keys()]) {
+    if (key.startsWith("inv_")) url.searchParams.delete(key);
+  }
+  const values = {
+    inv_q: $("#inventory-search").value.trim(),
+    inv_location: $("#inventory-location-filter").value,
+    inv_sort: $("#inventory-sort").value,
+    inv_difference_direction: $("#inventory-difference-direction").value,
+    inv_differences_only: $("#inventory-differences-only").checked,
+    inv_low_stock: $("#inventory-low-stock-only").checked,
+    inv_no_minimum: $("#inventory-no-minimum-only").checked,
+    inv_zero_stock: $("#inventory-zero-stock-only").checked,
+    inv_crud_zero: $("#inventory-crud-zero-only").checked,
+    inv_no_movements: $("#inventory-no-movements-only").checked,
+    inv_archived: $("#show-archived-items").checked,
+  };
+  for (const [key, value] of Object.entries(values)) {
+    url.searchParams.set(key, String(value));
+  }
+  return url.href;
 }
 
 function saveInventoryView() {
@@ -58,7 +116,11 @@ function saveInventoryView() {
       locationSummarySort: $("#location-summary-sort").value,
       sort: $("#inventory-sort").value,
       differencesOnly: $("#inventory-differences-only").checked,
+      differenceDirection: $("#inventory-difference-direction").value,
       lowStockOnly: $("#inventory-low-stock-only").checked,
+      noMinimumOnly: $("#inventory-no-minimum-only").checked,
+      zeroStockOnly: $("#inventory-zero-stock-only").checked,
+      crudZeroOnly: $("#inventory-crud-zero-only").checked,
       noMovementsOnly: $("#inventory-no-movements-only").checked,
       showArchived: $("#show-archived-items").checked,
     }));
@@ -70,7 +132,11 @@ function prepareActiveCatalogView() {
   $("#inventory-search").value = "";
   $("#inventory-location-filter").value = "";
   $("#inventory-differences-only").checked = false;
+  $("#inventory-difference-direction").value = "";
   $("#inventory-low-stock-only").checked = false;
+  $("#inventory-no-minimum-only").checked = false;
+  $("#inventory-zero-stock-only").checked = false;
+  $("#inventory-crud-zero-only").checked = false;
   $("#inventory-no-movements-only").checked = false;
   saveInventoryView();
 }
@@ -100,6 +166,33 @@ function trackInventoryUpdate(starting) {
   pendingInventoryUpdates = Math.max(0, pendingInventoryUpdates + (starting ? 1 : -1));
   updateRefreshButtonState();
   updateInventoryBusyState();
+}
+
+async function showInlineInventoryConflict(error, itemId, field, value) {
+  if (error.status !== 409 || !error.message.includes("otra sesión")) return false;
+  pendingInlineConflict = { itemId, field, value };
+  let refreshed = false;
+  try {
+    await refresh();
+    refreshed = true;
+  } catch {
+    // Keep the intended value until a fresh catalog snapshot is available.
+  }
+  const latest = refreshed ? items.find((item) => item.id === itemId && !item.archived_at) : null;
+  const labels = { location: "ubicación", minimum_stock: "stock mínimo", crud_stock: "stock CRUD" };
+  const fieldLabel = labels[field];
+  const currentValue = latest?.[field];
+  const shownCurrent = field === "location" ? currentValue || "sin ubicación" : Number.isSafeInteger(currentValue) ? formatInteger(currentValue) : "desconocido";
+  const shownDesired = field === "location" ? value || "sin ubicación" : formatInteger(value);
+  $("#inventory-conflict-message").textContent = latest
+    ? `${latest.name}: ${fieldLabel} ahora es ${shownCurrent}; tu cambio era ${shownDesired}.`
+    : `No se pudo cargar la versión actual de ${fieldLabel}. Actualiza el catálogo antes de reaplicar el cambio.`;
+  $("#inventory-conflict-reapply").textContent = latest ? "Revisar y reaplicar" : "Actualizar y revisar";
+  $("#inventory-conflict-reapply").hidden = false;
+  $("#inventory-conflict-panel").hidden = false;
+  $("#inventory-conflict-reapply").focus({ preventScroll: true });
+  showToast(error.message, true);
+  return true;
 }
 
 function datesForHistoryRange(days) {
@@ -170,10 +263,20 @@ function saveHistoryView() {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-  });
+  const method = String(options.method || "GET").toUpperCase();
+  let response;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    response = await fetch(path, {
+      ...options,
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    });
+    if (method !== "GET" || response.status !== 503 || attempt === 1) break;
+    const retryAfterHeader = response.headers.get("Retry-After");
+    if (retryAfterHeader === null || !retryAfterHeader.trim()) break;
+    const retryAfter = Number(retryAfterHeader);
+    if (!Number.isFinite(retryAfter) || retryAfter < 0 || retryAfter > 5) break;
+    await new Promise((resolve) => setTimeout(resolve, retryAfter * 1000));
+  }
   let data;
   try {
     data = await response.json();
@@ -214,7 +317,10 @@ function summarizeLocations(sourceItems) {
         items: 0,
         crudStock: 0n,
         eventStock: 0n,
+        zeroStockItems: 0,
+        crudZeroItems: 0,
         minimumStock: 0n,
+        noMinimumItems: 0,
         differentItems: 0,
         differenceUnits: 0n,
         lowStockItems: 0,
@@ -229,7 +335,10 @@ function summarizeLocations(sourceItems) {
     summary.items += 1;
     summary.crudStock += crudStock;
     summary.eventStock += eventStock;
+    if (item.event_stock === 0) summary.zeroStockItems += 1;
+    if (item.crud_stock === 0) summary.crudZeroItems += 1;
     summary.minimumStock += minimumStock;
+    if (item.minimum_stock === 0) summary.noMinimumItems += 1;
     if (difference) {
       summary.differentItems += 1;
       summary.differenceUnits += difference < 0n ? -difference : difference;
@@ -253,7 +362,10 @@ function renderLocationSummary() {
     if (sortMode === "items") order = b.items - a.items;
     if (sortMode === "crud") order = b.crudStock === a.crudStock ? 0 : b.crudStock > a.crudStock ? 1 : -1;
     if (sortMode === "stock") order = b.eventStock === a.eventStock ? 0 : b.eventStock > a.eventStock ? 1 : -1;
+    if (sortMode === "zero-stock") order = b.zeroStockItems - a.zeroStockItems;
+    if (sortMode === "crud-zero") order = b.crudZeroItems - a.crudZeroItems;
     if (sortMode === "minimum") order = b.minimumStock === a.minimumStock ? 0 : b.minimumStock > a.minimumStock ? 1 : -1;
+    if (sortMode === "no-minimum") order = b.noMinimumItems - a.noMinimumItems;
     if (sortMode === "restock") order = b.restockUnits === a.restockUnits ? 0 : b.restockUnits > a.restockUnits ? 1 : -1;
     if (sortMode === "differences") order = b.differenceUnits === a.differenceUnits ? 0 : b.differenceUnits > a.differenceUnits ? 1 : -1;
     return order || byLocation(a, b);
@@ -263,7 +375,10 @@ function renderLocationSummary() {
     items: "location-summary-sort-items",
     crud: "location-summary-sort-crud",
     stock: "location-summary-sort-stock",
+    "zero-stock": "location-summary-sort-zero-stock",
+    "crud-zero": "location-summary-sort-crud-zero",
     minimum: "location-summary-sort-minimum",
+    "no-minimum": "location-summary-sort-no-minimum",
     restock: "location-summary-sort-restock",
     differences: "location-summary-sort-differences",
   }[sortMode];
@@ -273,25 +388,32 @@ function renderLocationSummary() {
     items: result.items + summary.items,
     crudStock: result.crudStock + summary.crudStock,
     eventStock: result.eventStock + summary.eventStock,
+    zeroStockItems: result.zeroStockItems + summary.zeroStockItems,
+    crudZeroItems: result.crudZeroItems + summary.crudZeroItems,
     minimumStock: result.minimumStock + summary.minimumStock,
+    noMinimumItems: result.noMinimumItems + summary.noMinimumItems,
     differentItems: result.differentItems + summary.differentItems,
     differenceUnits: result.differenceUnits + summary.differenceUnits,
     lowStockItems: result.lowStockItems + summary.lowStockItems,
     restockUnits: result.restockUnits + summary.restockUnits,
   }), {
-    items: 0, crudStock: 0n, eventStock: 0n, minimumStock: 0n, differentItems: 0,
+    items: 0, crudStock: 0n, eventStock: 0n, zeroStockItems: 0, crudZeroItems: 0, minimumStock: 0n, noMinimumItems: 0, differentItems: 0,
     differenceUnits: 0n, lowStockItems: 0, restockUnits: 0n,
   });
   $("#location-summary-rows").innerHTML = summaries.map((summary) => `<tr>
     <td><button class="location-summary-link" type="button" data-location-summary-filter="${summary.key ? `loc:${escapeHtml(summary.key)}` : "missing"}" aria-label="Ver artículos de ${escapeHtml(summary.label)}">${escapeHtml(summary.label)}</button></td><td>${formatInteger(summary.items)}</td>
-    <td>${summary.crudStock.toLocaleString("es-ES")}</td><td>${summary.eventStock.toLocaleString("es-ES")}</td><td>${summary.minimumStock.toLocaleString("es-ES")}</td>
+    <td>${summary.crudStock.toLocaleString("es-ES")}</td><td>${summary.eventStock.toLocaleString("es-ES")}</td>
+    <td><button class="location-summary-link" type="button" data-location-summary-filter="${summary.key ? `loc:${escapeHtml(summary.key)}` : "missing"}" data-summary-condition="zero-stock" aria-label="Ver ${formatInteger(summary.zeroStockItems)} artículos sin stock de eventos en ${escapeHtml(summary.label)}" ${summary.zeroStockItems ? "" : "disabled"}>${formatInteger(summary.zeroStockItems)}</button></td>
+    <td><button class="location-summary-link" type="button" data-location-summary-filter="${summary.key ? `loc:${escapeHtml(summary.key)}` : "missing"}" data-summary-condition="crud-zero" aria-label="Ver ${formatInteger(summary.crudZeroItems)} artículos con stock CRUD cero en ${escapeHtml(summary.label)}" ${summary.crudZeroItems ? "" : "disabled"}>${formatInteger(summary.crudZeroItems)}</button></td><td>${summary.minimumStock.toLocaleString("es-ES")}</td>
+    <td><button class="location-summary-link" type="button" data-location-summary-filter="${summary.key ? `loc:${escapeHtml(summary.key)}` : "missing"}" data-summary-condition="no-minimum" aria-label="Ver ${formatInteger(summary.noMinimumItems)} artículos sin mínimo configurado en ${escapeHtml(summary.label)}" ${summary.noMinimumItems ? "" : "disabled"}>${formatInteger(summary.noMinimumItems)}</button></td>
     <td>${renderLocationDifference(summary.crudStock, summary.eventStock)}</td>
     <td><button class="location-summary-link" type="button" data-location-summary-filter="${summary.key ? `loc:${escapeHtml(summary.key)}` : "missing"}" data-summary-condition="differences" aria-label="Ver ${formatInteger(summary.differentItems)} artículos con diferencias en ${escapeHtml(summary.label)}" ${summary.differentItems ? "" : "disabled"}>${formatInteger(summary.differentItems)}</button></td><td>${summary.differenceUnits.toLocaleString("es-ES")}</td>
     <td><button class="location-summary-link" type="button" data-location-summary-filter="${summary.key ? `loc:${escapeHtml(summary.key)}` : "missing"}" data-summary-condition="low-stock" aria-label="Ver ${formatInteger(summary.lowStockItems)} artículos bajo el mínimo en ${escapeHtml(summary.label)}" ${summary.lowStockItems ? "" : "disabled"}>${formatInteger(summary.lowStockItems)}</button></td><td>${summary.restockUnits.toLocaleString("es-ES")}</td>
   </tr>`).join("");
   $("#location-summary-total").innerHTML = `<tr>
     <td>Total activo</td><td>${formatInteger(total.items)}</td>
-    <td>${total.crudStock.toLocaleString("es-ES")}</td><td>${total.eventStock.toLocaleString("es-ES")}</td><td>${total.minimumStock.toLocaleString("es-ES")}</td>
+    <td>${total.crudStock.toLocaleString("es-ES")}</td><td>${total.eventStock.toLocaleString("es-ES")}</td>
+    <td>${formatInteger(total.zeroStockItems)}</td><td>${formatInteger(total.crudZeroItems)}</td><td>${total.minimumStock.toLocaleString("es-ES")}</td><td>${formatInteger(total.noMinimumItems)}</td>
     <td>${renderLocationDifference(total.crudStock, total.eventStock)}</td>
     <td>${formatInteger(total.differentItems)}</td><td>${total.differenceUnits.toLocaleString("es-ES")}</td>
     <td>${formatInteger(total.lowStockItems)}</td><td>${total.restockUnits.toLocaleString("es-ES")}</td>
@@ -514,9 +636,151 @@ function renderItems() {
   const itemsWithoutMovements = catalogItems.filter((item) => !item.last_event_at).length;
   $("#inventory-no-movements-count").textContent = `(${itemsWithoutMovements})`;
   $("#inventory-no-movements-label").hidden = catalogItems.length === 0;
+  const zeroStockItems = catalogItems.filter((item) => item.event_stock === 0).length;
+  $("#inventory-zero-stock-count").textContent = `(${zeroStockItems})`;
+  $("#inventory-zero-stock-label").hidden = catalogItems.length === 0;
+  const crudZeroItems = catalogItems.filter((item) => item.crud_stock === 0).length;
+  $("#inventory-crud-zero-count").textContent = `(${crudZeroItems})`;
+  $("#inventory-crud-zero-label").hidden = catalogItems.length === 0;
+  const zeroStockExport = $("#zero-stock-export-csv");
+  const activeZeroStockItems = activeItems.filter((item) => item.event_stock === 0).length;
+  zeroStockExport.hidden = showArchived || activeZeroStockItems === 0;
+  zeroStockExport.textContent = `Lista de stock cero CSV · ${activeZeroStockItems}`;
+  zeroStockExport.title = `${activeZeroStockItems} artículos activos con stock de eventos cero`;
+  const crudZeroExport = $("#crud-zero-export-csv");
+  const activeCrudZeroItems = activeItems.filter((item) => item.crud_stock === 0).length;
+  crudZeroExport.hidden = showArchived || activeCrudZeroItems === 0;
+  crudZeroExport.textContent = `Lista de stock CRUD cero CSV · ${activeCrudZeroItems}`;
+  crudZeroExport.title = `${activeCrudZeroItems} artículos activos con stock CRUD cero`;
+  const itemsWithoutMinimum = catalogItems.filter((item) => item.minimum_stock === 0).length;
+  $("#inventory-no-minimum-count").textContent = `(${itemsWithoutMinimum})`;
+  $("#inventory-no-minimum-label").hidden = catalogItems.length === 0;
+  const activeItemsWithoutMinimum = activeItems.filter((item) => item.minimum_stock === 0).length;
+  const noMinimumExport = $("#no-minimum-export-csv");
+  noMinimumExport.hidden = showArchived || activeItemsWithoutMinimum === 0;
+  noMinimumExport.textContent = `Lista sin mínimo CSV · ${activeItemsWithoutMinimum}`;
+  noMinimumExport.title = `${activeItemsWithoutMinimum} artículos activos sin stock mínimo configurado`;
+  const minimumSheetExport = $("#minimum-stock-sheet-export-csv");
+  const minimumSheetLimitNote = $("#minimum-stock-sheet-limit-note");
+  const minimumSheetSearch = $("#inventory-search").value.trim();
+  const minimumSheetLocation = $("#inventory-location-filter").value;
+  const differenceDirection = $("#inventory-difference-direction").value;
+  const minimumSheetFilters = [
+    ["differences_only", $("#inventory-differences-only").checked],
+    ["low_stock", $("#inventory-low-stock-only").checked],
+    ["no_minimum", $("#inventory-no-minimum-only").checked],
+    ["zero_stock", $("#inventory-zero-stock-only").checked],
+    ["crud_zero", $("#inventory-crud-zero-only").checked],
+    ["no_movements", $("#inventory-no-movements-only").checked],
+  ];
+  const minimumSheetLocationItem = minimumSheetLocation.startsWith("loc:")
+    ? activeItems.find((item) => normalizeText(item.location || "") === minimumSheetLocation.slice(4))
+    : null;
+  const minimumSheetLocationName = minimumSheetLocationItem?.location || "";
+  const minimumSheetItems = activeItems.filter((item) => {
+    if (minimumSheetSearch && !normalizeText(`${item.name} ${item.sku} ${item.location || ""}`).includes(normalizeText(minimumSheetSearch))) return false;
+    if (minimumSheetLocation === "missing" && (item.location || "").trim()) return false;
+    if (minimumSheetLocationName && normalizeText(item.location || "") !== normalizeText(minimumSheetLocationName)) return false;
+    if (differenceDirection === "crud-more" && item.crud_stock <= item.event_stock) return false;
+    if (differenceDirection === "events-more" && item.event_stock <= item.crud_stock) return false;
+    if ($("#inventory-differences-only").checked && item.crud_stock === item.event_stock) return false;
+    if ($("#inventory-low-stock-only").checked && !(item.minimum_stock > 0 && item.event_stock < item.minimum_stock)) return false;
+    if ($("#inventory-no-minimum-only").checked && item.minimum_stock !== 0) return false;
+    if ($("#inventory-zero-stock-only").checked && item.event_stock !== 0) return false;
+    if ($("#inventory-crud-zero-only").checked && item.crud_stock !== 0) return false;
+    if ($("#inventory-no-movements-only").checked && item.last_event_at) return false;
+    return true;
+  });
+  const minimumSheetParams = new URLSearchParams();
+  if (minimumSheetSearch) minimumSheetParams.set("q", minimumSheetSearch);
+  if (minimumSheetLocation === "missing") minimumSheetParams.set("location_missing", "true");
+  else if (minimumSheetLocationName) minimumSheetParams.set("location", minimumSheetLocationName);
+  if (differenceDirection) minimumSheetParams.set("difference_direction", differenceDirection);
+  minimumSheetFilters.forEach(([name, enabled]) => { if (enabled) minimumSheetParams.set(name, "true"); });
+  minimumSheetExport.href = `/api/items/minimum-stock-sheet.csv${minimumSheetParams.size ? `?${minimumSheetParams}` : ""}`;
+  minimumSheetExport.hidden = showArchived || minimumSheetItems.length === 0 || minimumSheetItems.length > 10_000;
+  minimumSheetExport.textContent = `Hoja de mínimos CSV · ${minimumSheetItems.length}`;
+  minimumSheetExport.title = `${minimumSheetItems.length} artículos activos incluidos`;
+  $("#minimum-stock-import-label").hidden = showArchived || activeItems.length === 0;
+  minimumSheetLimitNote.hidden = showArchived || minimumSheetItems.length <= 10_000;
+  minimumSheetLimitNote.textContent = minimumSheetItems.length > 10_000 ? "Filtra por búsqueda, ubicación o estado para preparar una hoja de hasta 10.000 artículos." : "";
+  const locationSheetExport = $("#location-sheet-export-csv");
+  const locationSheetLimitNote = $("#location-sheet-limit-note");
+  const locationSheetFilters = [
+    ["differences_only", $("#inventory-differences-only").checked],
+    ["low_stock", $("#inventory-low-stock-only").checked],
+    ["no_minimum", $("#inventory-no-minimum-only").checked],
+    ["zero_stock", $("#inventory-zero-stock-only").checked],
+    ["crud_zero", $("#inventory-crud-zero-only").checked],
+    ["no_movements", $("#inventory-no-movements-only").checked],
+  ];
+  const locationSheetItems = activeItems.filter((item) => {
+    if (minimumSheetSearch && !normalizeText(`${item.name} ${item.sku} ${item.location || ""}`).includes(normalizeText(minimumSheetSearch))) return false;
+    if (minimumSheetLocation === "missing" && (item.location || "").trim()) return false;
+    if (minimumSheetLocationName && normalizeText(item.location || "") !== normalizeText(minimumSheetLocationName)) return false;
+    if (differenceDirection === "crud-more" && item.crud_stock <= item.event_stock) return false;
+    if (differenceDirection === "events-more" && item.event_stock <= item.crud_stock) return false;
+    if ($("#inventory-differences-only").checked && item.crud_stock === item.event_stock) return false;
+    if ($("#inventory-low-stock-only").checked && !(item.minimum_stock > 0 && item.event_stock < item.minimum_stock)) return false;
+    if ($("#inventory-no-minimum-only").checked && item.minimum_stock !== 0) return false;
+    if ($("#inventory-zero-stock-only").checked && item.event_stock !== 0) return false;
+    if ($("#inventory-crud-zero-only").checked && item.crud_stock !== 0) return false;
+    if ($("#inventory-no-movements-only").checked && item.last_event_at) return false;
+    return true;
+  });
+  const locationSheetParams = new URLSearchParams();
+  if (minimumSheetSearch) locationSheetParams.set("q", minimumSheetSearch);
+  if (minimumSheetLocation === "missing") locationSheetParams.set("location_missing", "true");
+  else if (minimumSheetLocationName) locationSheetParams.set("location", minimumSheetLocationName);
+  if (differenceDirection) locationSheetParams.set("difference_direction", differenceDirection);
+  locationSheetFilters.forEach(([name, enabled]) => { if (enabled) locationSheetParams.set(name, "true"); });
+  locationSheetExport.href = `/api/items/location-sheet.csv${locationSheetParams.size ? `?${locationSheetParams}` : ""}`;
+  locationSheetExport.hidden = showArchived || locationSheetItems.length === 0 || locationSheetItems.length > 10_000;
+  locationSheetExport.textContent = `Hoja de ubicaciones CSV · ${locationSheetItems.length}`;
+  locationSheetExport.title = `${locationSheetItems.length} artículos activos incluidos`;
+  $("#location-sheet-import-label").hidden = showArchived || activeItems.length === 0;
+  locationSheetLimitNote.hidden = showArchived || locationSheetItems.length <= 10_000;
+  locationSheetLimitNote.textContent = locationSheetItems.length > 10_000 ? "Filtra por búsqueda, ubicación o estado para preparar una hoja de hasta 10.000 artículos." : "";
+  const crudStockSheetExport = $("#crud-stock-sheet-export-csv");
+  const crudStockSheetLimitNote = $("#crud-stock-sheet-limit-note");
+  const crudStockSheetFilters = [
+    ["differences_only", $("#inventory-differences-only").checked],
+    ["low_stock", $("#inventory-low-stock-only").checked],
+    ["no_minimum", $("#inventory-no-minimum-only").checked],
+    ["zero_stock", $("#inventory-zero-stock-only").checked],
+    ["crud_zero", $("#inventory-crud-zero-only").checked],
+    ["no_movements", $("#inventory-no-movements-only").checked],
+  ];
+  const crudStockSheetItems = activeItems.filter((item) => {
+    if (minimumSheetSearch && !normalizeText(`${item.name} ${item.sku} ${item.location || ""}`).includes(normalizeText(minimumSheetSearch))) return false;
+    if (minimumSheetLocation === "missing" && (item.location || "").trim()) return false;
+    if (minimumSheetLocationName && normalizeText(item.location || "") !== normalizeText(minimumSheetLocationName)) return false;
+    if (differenceDirection === "crud-more" && item.crud_stock <= item.event_stock) return false;
+    if (differenceDirection === "events-more" && item.event_stock <= item.crud_stock) return false;
+    if ($("#inventory-differences-only").checked && item.crud_stock === item.event_stock) return false;
+    if ($("#inventory-low-stock-only").checked && !(item.minimum_stock > 0 && item.event_stock < item.minimum_stock)) return false;
+    if ($("#inventory-no-minimum-only").checked && item.minimum_stock !== 0) return false;
+    if ($("#inventory-zero-stock-only").checked && item.event_stock !== 0) return false;
+    if ($("#inventory-crud-zero-only").checked && item.crud_stock !== 0) return false;
+    if ($("#inventory-no-movements-only").checked && item.last_event_at) return false;
+    return true;
+  });
+  const crudStockSheetParams = new URLSearchParams();
+  if (minimumSheetSearch) crudStockSheetParams.set("q", minimumSheetSearch);
+  if (minimumSheetLocation === "missing") crudStockSheetParams.set("location_missing", "true");
+  else if (minimumSheetLocationName) crudStockSheetParams.set("location", minimumSheetLocationName);
+  if (differenceDirection) crudStockSheetParams.set("difference_direction", differenceDirection);
+  crudStockSheetFilters.forEach(([name, enabled]) => { if (enabled) crudStockSheetParams.set(name, "true"); });
+  crudStockSheetExport.href = `/api/items/crud-stock-sheet.csv${crudStockSheetParams.size ? `?${crudStockSheetParams}` : ""}`;
+  crudStockSheetExport.hidden = showArchived || crudStockSheetItems.length === 0 || crudStockSheetItems.length > 10_000;
+  crudStockSheetExport.textContent = `Hoja stock CRUD CSV · ${crudStockSheetItems.length}`;
+  crudStockSheetExport.title = `${crudStockSheetItems.length} artículos activos incluidos`;
+  $("#crud-stock-sheet-import-label").hidden = showArchived || activeItems.length === 0;
+  crudStockSheetLimitNote.hidden = showArchived || crudStockSheetItems.length <= 10_000;
+  crudStockSheetLimitNote.textContent = crudStockSheetItems.length > 10_000 ? "Filtra por búsqueda, ubicación o estado para preparar una hoja de hasta 10.000 artículos." : "";
   $("#archived-item-count").textContent = `(${archivedItems.length})`;
   $("#archived-items-filter-label").hidden = archivedItems.length === 0;
-  const hasInventoryFilters = $("#inventory-search").value.trim() || $("#inventory-location-filter").value || $("#inventory-differences-only").checked || $("#inventory-low-stock-only").checked || $("#inventory-no-movements-only").checked;
+  const hasInventoryFilters = $("#inventory-search").value.trim() || $("#inventory-location-filter").value || $("#inventory-differences-only").checked || $("#inventory-difference-direction").value || $("#inventory-low-stock-only").checked || $("#inventory-no-minimum-only").checked || $("#inventory-zero-stock-only").checked || $("#inventory-crud-zero-only").checked || $("#inventory-no-movements-only").checked;
   $("#item-count").textContent = activeItems.length;
   $("#all-items-card").setAttribute("aria-pressed", String(!showArchived && !hasInventoryFilters));
   $("#clear-inventory-filters").hidden = !showArchived && !hasInventoryFilters;
@@ -561,6 +825,14 @@ function renderItems() {
   differenceExport.hidden = differenceCount === 0;
   differenceExport.textContent = `Lista de conciliación CSV · ${differenceCount}`;
   differenceExport.title = `${differenceCount} artículos activos; ${differenceUnitsExact} unidades por conciliar en total`;
+  const crudMoreItems = differenceItems.filter((item) => item.crud_stock > item.event_stock).length;
+  const eventsMoreItems = differenceItems.filter((item) => item.event_stock > item.crud_stock).length;
+  const crudMoreExport = $("#crud-more-export-csv");
+  crudMoreExport.hidden = crudMoreItems === 0;
+  crudMoreExport.textContent = `CRUD mayor que eventos CSV · ${crudMoreItems}`;
+  const eventsMoreExport = $("#events-more-export-csv");
+  eventsMoreExport.hidden = eventsMoreItems === 0;
+  eventsMoreExport.textContent = `Eventos mayores que CRUD CSV · ${eventsMoreItems}`;
   $("#difference-note").textContent = `${differenceUnitsCompact} uds. por conciliar`;
   $("#difference-note").title = `Suma de las diferencias absolutas entre CRUD y eventos: ${differenceUnitsExact} unidades`;
   $("#difference-card").setAttribute(
@@ -615,15 +887,22 @@ function renderItems() {
   const locationFilter = selectedLocationFilter.startsWith("loc:") ? selectedLocationFilter.slice(4) : "";
   const differencesOnly = $("#inventory-differences-only").checked;
   const lowStockOnly = $("#inventory-low-stock-only").checked;
+  const noMinimumOnly = $("#inventory-no-minimum-only").checked;
+  const zeroStockOnly = $("#inventory-zero-stock-only").checked;
+  const crudZeroOnly = $("#inventory-crud-zero-only").checked;
   const noMovementsOnly = $("#inventory-no-movements-only").checked;
   const sortMode = $("#inventory-sort").value;
   const visibleItems = catalogItems.filter((item) => {
     const matchesSearch = !search || normalizeText(`${item.name} ${item.sku} ${item.location || ""}`).includes(search);
     const hasDifference = item.crud_stock !== item.event_stock;
     const isLowStock = item.minimum_stock > 0 && item.event_stock < item.minimum_stock;
+    const hasNoMinimum = item.minimum_stock === 0;
+    const hasZeroStock = item.event_stock === 0;
+    const hasCrudZero = item.crud_stock === 0;
     const hasNoMovements = !item.last_event_at;
     const hasMissingLocation = !normalizeText(item.location || "").trim();
-    return matchesSearch && (!missingLocationOnly || hasMissingLocation) && (!locationFilter || normalizeText(item.location || "").trim() === locationFilter) && (!differencesOnly || hasDifference) && (!lowStockOnly || isLowStock) && (!noMovementsOnly || hasNoMovements);
+    const matchesDifferenceDirection = !differenceDirection || (differenceDirection === "crud-more" ? item.crud_stock > item.event_stock : item.event_stock > item.crud_stock);
+    return matchesSearch && (!missingLocationOnly || hasMissingLocation) && (!locationFilter || normalizeText(item.location || "").trim() === locationFilter) && (!differencesOnly || hasDifference) && matchesDifferenceDirection && (!lowStockOnly || isLowStock) && (!noMinimumOnly || hasNoMinimum) && (!zeroStockOnly || hasZeroStock) && (!crudZeroOnly || hasCrudZero) && (!noMovementsOnly || hasNoMovements);
   }).sort((a, b) => {
     const aName = normalizeText(a.name);
     const bName = normalizeText(b.name);
@@ -648,6 +927,12 @@ function renderItems() {
     }
     if (sortMode === "stock-asc") return a.event_stock - b.event_stock || byName;
     if (sortMode === "stock-desc") return b.event_stock - a.event_stock || byName;
+    if (sortMode === "crud-asc") return a.crud_stock - b.crud_stock || byName;
+    if (sortMode === "crud-desc") return b.crud_stock - a.crud_stock || byName;
+    if (sortMode === "minimum-asc") return a.minimum_stock - b.minimum_stock || byName;
+    if (sortMode === "minimum-desc") return b.minimum_stock - a.minimum_stock || byName;
+    if (sortMode === "crud-excess") return (b.crud_stock - b.event_stock) - (a.crud_stock - a.event_stock) || byName;
+    if (sortMode === "events-excess") return (a.crud_stock - a.event_stock) - (b.crud_stock - b.event_stock) || byName;
     if (sortMode === "archived") return (b.archived_at || "").localeCompare(a.archived_at || "") || byName;
     if (sortMode === "activity") return (b.last_event_at || "").localeCompare(a.last_event_at || "") || byName;
     if (sortMode === "difference") {
@@ -736,8 +1021,12 @@ function updateExportLink() {
 function updateInventoryExportLink() {
   const searchTerm = $("#inventory-search").value.trim();
   const selectedLocation = $("#inventory-location-filter").value;
+  const differenceDirection = $("#inventory-difference-direction").value;
   const differencesOnly = $("#inventory-differences-only").checked;
   const lowStockOnly = $("#inventory-low-stock-only").checked;
+  const noMinimumOnly = $("#inventory-no-minimum-only").checked;
+  const zeroStockOnly = $("#inventory-zero-stock-only").checked;
+  const crudZeroOnly = $("#inventory-crud-zero-only").checked;
   const noMovementsOnly = $("#inventory-no-movements-only").checked;
   const archivedOnly = $("#show-archived-items").checked;
   const sortOrder = $("#inventory-sort").value;
@@ -746,8 +1035,12 @@ function updateInventoryExportLink() {
   if (searchTerm) params.set("q", searchTerm);
   if (selectedLocation === "missing") params.set("location_missing", "true");
   else if (selectedLocation.startsWith("loc:")) params.set("location", selectedLocation.slice(4));
+  if (differenceDirection) params.set("difference_direction", differenceDirection);
   if (differencesOnly) params.set("differences_only", "true");
   if (lowStockOnly) params.set("low_stock", "true");
+  if (noMinimumOnly) params.set("no_minimum", "true");
+  if (zeroStockOnly) params.set("zero_stock", "true");
+  if (crudZeroOnly) params.set("crud_zero", "true");
   if (noMovementsOnly) params.set("no_movements", "true");
   if (archivedOnly) params.set("archived_only", "true");
   const query = params.toString();
@@ -760,16 +1053,45 @@ function updateCountSheetExportLink() {
   const selectedLocation = $("#inventory-location-filter").value;
   const missingLocationOnly = selectedLocation === "missing";
   const locationFilter = selectedLocation.startsWith("loc:") ? selectedLocation.slice(4) : "";
+  const differencesOnly = $("#inventory-differences-only").checked;
+  const lowStockOnly = $("#inventory-low-stock-only").checked;
+  const noMinimumOnly = $("#inventory-no-minimum-only").checked;
+  const zeroStockOnly = $("#inventory-zero-stock-only").checked;
+  const crudZeroOnly = $("#inventory-crud-zero-only").checked;
+  const differenceDirection = $("#inventory-difference-direction").value;
+  const noMovementsOnly = $("#inventory-no-movements-only").checked;
   const matches = activeItems.filter((item) => {
     const matchesSearch = !search || normalizeText(`${item.name} ${item.sku} ${item.location || ""}`).includes(search);
     const normalizedLocation = normalizeText(item.location || "").trim();
-    return matchesSearch && (!missingLocationOnly || !normalizedLocation) && (!locationFilter || normalizedLocation === locationFilter);
+    const hasDifference = item.crud_stock !== item.event_stock;
+    const isLowStock = item.minimum_stock > 0 && item.event_stock < item.minimum_stock;
+    const hasNoMinimum = item.minimum_stock === 0;
+    const hasZeroStock = item.event_stock === 0;
+    const hasCrudZero = item.crud_stock === 0;
+    const hasNoMovements = !item.last_event_at;
+    return matchesSearch
+      && (!missingLocationOnly || !normalizedLocation)
+      && (!locationFilter || normalizedLocation === locationFilter)
+      && (!differencesOnly || hasDifference)
+      && (!differenceDirection || (differenceDirection === "crud-more" ? item.crud_stock > item.event_stock : item.event_stock > item.crud_stock))
+      && (!lowStockOnly || isLowStock)
+      && (!noMinimumOnly || hasNoMinimum)
+      && (!zeroStockOnly || hasZeroStock)
+      && (!crudZeroOnly || hasCrudZero)
+      && (!noMovementsOnly || hasNoMovements);
   });
   const params = new URLSearchParams();
   const searchTerm = $("#inventory-search").value.trim();
   if (searchTerm) params.set("q", searchTerm);
   if (missingLocationOnly) params.set("location_missing", "true");
   else if (locationFilter) params.set("location", locationFilter);
+  if (differenceDirection) params.set("difference_direction", differenceDirection);
+  if (differencesOnly) params.set("differences_only", "true");
+  if (lowStockOnly) params.set("low_stock", "true");
+  if (noMinimumOnly) params.set("no_minimum", "true");
+  if (zeroStockOnly) params.set("zero_stock", "true");
+  if (crudZeroOnly) params.set("crud_zero", "true");
+  if (noMovementsOnly) params.set("no_movements", "true");
   const query = params.toString();
   const link = $("#count-sheet-export-csv");
   const archivedView = $("#show-archived-items").checked;
@@ -777,10 +1099,10 @@ function updateCountSheetExportLink() {
   link.href = `/api/items/count-sheet.csv${query ? `?${query}` : ""}`;
   link.hidden = archivedView || matches.length === 0 || overLimit;
   link.textContent = `Hoja de recuento CSV · ${formatInteger(matches.length)}`;
-  link.title = `${matches.length} artículos activos de la búsqueda y ubicación seleccionadas; máximo 10.000 por hoja`;
+  link.title = `${matches.length} artículos activos que coinciden con los filtros seleccionados; máximo 10.000 por hoja`;
   const limitNote = $("#count-sheet-limit-note");
   limitNote.hidden = archivedView || !overLimit;
-  limitNote.textContent = overLimit ? "La hoja supera 10.000 artículos. Filtra por búsqueda o ubicación para dividir el recuento." : "";
+  limitNote.textContent = overLimit ? "La hoja supera 10.000 artículos. Ajusta la búsqueda, ubicación o filtros para dividir el recuento." : "";
 }
 
 function eventLabel(event) {
@@ -937,31 +1259,77 @@ async function refreshData(requestId) {
   itemsLoaded = true;
   const projectionCard = $("#projection-card");
   const hasInvalidSequence = projection.mismatches.some((item) => !item.version_sequence_valid);
+  const hasNegativeBalance = projection.mismatches.some((item) => !item.balance_sequence_valid);
+  const hasInvalidEventSemantics = projection.mismatches.some((item) => !item.event_semantics_valid);
   projectionCard.classList.toggle("projection-alert", !projection.consistent);
   $("#projection-status").textContent = projection.consistent
     ? "Al día"
     : `${projection.mismatch_count} incidencia${projection.mismatch_count === 1 ? "" : "s"}`;
-  $("#projection-note").textContent = projection.consistent
-    ? `${projection.items_checked} artículo${projection.items_checked === 1 ? "" : "s"} comparado${projection.items_checked === 1 ? "" : "s"} con los eventos`
-    : hasInvalidSequence
+  let projectionNote = `${projection.items_checked} artículo${projection.items_checked === 1 ? "" : "s"} comparado${projection.items_checked === 1 ? "" : "s"} con los eventos`;
+  if (!projection.consistent) {
+    projectionNote = hasInvalidSequence
       ? "el registro contiene versiones no consecutivas"
-      : "el stock proyectado no coincide con el registro";
+      : hasNegativeBalance
+        ? "el historial produce un saldo negativo"
+        : hasInvalidEventSemantics
+          ? "el historial contiene movimientos incoherentes"
+          : "el stock proyectado no coincide con el registro";
+  }
+  $("#projection-note").textContent = projectionNote;
   const warning = $("#projection-warning");
   warning.hidden = projection.consistent;
+  const projectionExport = $("#projection-export-csv");
+  projectionExport.hidden = projection.consistent;
+  projectionExport.textContent = `Informe de auditoría CSV · ${projection.mismatch_count}`;
+  projectionExport.title = `${projection.mismatch_count} incidencias de proyección con los datos completos para revisar`;
+  const problemEventButton = $("#projection-problem-event");
+  const firstNegativeEvent = projection.mismatches.find((item) => item.negative_balance_event)?.negative_balance_event?.event_id;
+  const firstInvalidVersionEvent = projection.mismatches.find((item) => item.invalid_version_event)?.invalid_version_event?.event_id;
+  const firstInvalidSemanticsEvent = projection.mismatches.find((item) => item.invalid_event_semantics)?.invalid_event_semantics?.event_id;
+  const firstProblemEvent = firstNegativeEvent || firstInvalidVersionEvent || firstInvalidSemanticsEvent;
+  problemEventButton.hidden = !firstProblemEvent;
+  problemEventButton.dataset.eventDetails = firstProblemEvent || "";
+  problemEventButton.textContent = firstNegativeEvent
+    ? "Abrir movimiento con saldo negativo"
+    : firstInvalidVersionEvent
+      ? "Abrir movimiento con versión incorrecta"
+      : "Abrir movimiento con datos incoherentes";
+  problemEventButton.title = firstProblemEvent ? `UUID ${firstProblemEvent}` : "";
   $("#projection-repair").hidden = !projection.repairable;
   if (!projection.consistent) {
     const details = projection.mismatches.slice(0, 3).map((item) => {
       const sequence = item.version_sequence_valid
         ? "secuencia continua"
         : `secuencia inválida (${item.first_event_version}–${item.last_event_version}, ${item.replayed_event_count} eventos)`;
-      return `${item.name}: stock ${item.projected_stock ?? "sin proyección"}/${item.replayed_stock}, versión ${item.projected_version ?? "—"}/${item.replayed_version}, ${sequence}`;
+      const negativeEvent = item.negative_balance_event
+        ? `, primer saldo negativo en ${item.negative_balance_event.event_id} (${item.negative_balance_event.stock_after} uds., versión ${item.negative_balance_event.version})`
+        : "";
+      const invalidVersionEvent = item.invalid_version_event
+        ? `, versión incorrecta en ${item.invalid_version_event.event_id} (esperada ${item.invalid_version_event.expected_version}, observada ${item.invalid_version_event.actual_version})`
+        : "";
+      const eventIssue = {
+        tipo_desconocido: "tipo desconocido",
+        cantidad_no_entera: "cantidad no entera",
+        cantidad_fuera_de_rango: "cantidad fuera del rango seguro",
+        cantidad_no_positiva: "cantidad no positiva",
+        saldo_fuera_de_rango: "saldo fuera del rango seguro",
+        objetivo_no_entero: "objetivo no entero",
+        objetivo_fuera_de_rango: "objetivo fuera del rango seguro",
+        objetivo_no_coincide: "saldo distinto del objetivo",
+      }[item.invalid_event_semantics?.reason] || "datos inválidos";
+      const invalidEvent = item.invalid_event_semantics
+        ? `, movimiento incoherente ${item.invalid_event_semantics.event_id} (${eventIssue})`
+        : "";
+      return `${item.name}: stock ${item.projected_stock ?? "sin proyección"}/${item.replayed_stock}, versión ${item.projected_version ?? "—"}/${item.replayed_version}, ${sequence}${negativeEvent}${invalidVersionEvent}${invalidEvent}`;
     });
     const remaining = projection.mismatch_count - details.length;
-    const limitation = hasInvalidSequence
-      ? " El registro tiene versiones fuera de secuencia; reconstruir solo puede corregir la proyección, no modificar los eventos guardados."
-      : "";
+    const limitation = [
+      hasInvalidSequence ? "El registro tiene versiones fuera de secuencia; reconstruir la proyección no corrige esos eventos." : "",
+      hasNegativeBalance ? "El historial produce stock negativo en algún movimiento y no se puede reconstruir sin reparar los eventos." : "",
+      hasInvalidEventSemantics ? "El historial contiene movimientos que no respetan el tipo o el stock objetivo; reconstruir la proyección no corrige esos eventos." : "",
+    ].filter(Boolean).join(" ");
     const heading = projection.repairable ? "Divergencias de proyección" : "Problemas de integridad del registro";
-    $("#projection-warning-text").textContent = `${heading}: ${details.join(" · ")}${remaining > 0 ? ` · y ${remaining} más` : ""}.${limitation}`;
+    $("#projection-warning-text").textContent = `${heading}: ${details.join(" · ")}${remaining > 0 ? ` · y ${remaining} más` : ""}.${limitation ? ` ${limitation}` : ""}`;
   }
   renderItems();
   updateMovementPreview();
@@ -995,11 +1363,17 @@ async function submitForm(form, pathFor, bodyFor, successMessage) {
       body.expected_version = item.version;
     }
     const editingItem = form === $("#item-form") && Boolean(form.dataset.itemId);
+    if (editingItem) {
+      body.expected_sku = form.dataset.expectedSku;
+      body.expected_name = form.dataset.expectedName;
+    }
     await api(pathFor(formData), { method: editingItem ? "PATCH" : "POST", body: JSON.stringify(body) });
     if (form === $("#item-form") && !editingItem) prepareActiveCatalogView();
     form.reset();
     delete form.dataset.eventId;
     delete form.dataset.itemId;
+    delete form.dataset.expectedSku;
+    delete form.dataset.expectedName;
     updateCharacterCounts();
     if (form === $("#movement-form")) updateMovementPreview();
     if (form === $("#correction-form")) updateCorrectionPreview();
@@ -1019,6 +1393,20 @@ async function submitForm(form, pathFor, bodyFor, successMessage) {
       } catch {
         showToast(error.message, true);
       }
+    } else if (form === $("#item-form") && form.dataset.itemId && error.status === 409 && error.message.includes("otra sesión")) {
+      let latestItem = null;
+      try {
+        await refresh();
+        latestItem = items.find((item) => item.id === Number(form.dataset.itemId) && !item.archived_at);
+      } catch {
+        // Keep the draft available even if refreshing the catalog also fails.
+      }
+      $("#item-conflict-note").textContent = latestItem
+        ? "El artículo cambió desde que abriste el editor. Tu borrador se conserva; puedes cargar la versión actual y volver a revisar."
+        : "El artículo cambió o dejó de estar activo. Tu borrador se conserva, pero no se pudo cargar su versión actual.";
+      $("#item-conflict-note").hidden = false;
+      $("#reload-item-latest").hidden = !latestItem;
+      showToast(error.message, true);
     } else {
       showToast(error.message, true);
     }
@@ -1174,10 +1562,12 @@ function finishImportPreview(confirmed) {
 
 function openCountSheetPreview(preview, fileName) {
   const absoluteUnits = BigInt(preview.absolute_adjustment_units).toLocaleString("es-ES");
+  const restockUnits = BigInt(preview.units_to_restock_after).toLocaleString("es-ES");
   const rows = Array.isArray(preview.sample) ? preview.sample : [];
   $("#count-sheet-preview-summary").textContent =
     `${fileName}: ${preview.counts_submitted} recuentos · ${preview.adjustments_to_create} ajustes nuevos · ` +
-    `${preview.no_change} sin diferencia · ${preview.already_applied} ya registrados · ${preview.skipped_blank_counts} sin rellenar · ${absoluteUnits} uds. de ajuste`;
+    `${preview.no_change} sin diferencia · ${preview.already_applied} ya registrados · ${preview.skipped_blank_counts} sin rellenar · ` +
+    `${absoluteUnits} uds. de ajuste · ${preview.low_stock_after_count} bajo mínimo tras recuentos nuevos · ${restockUnits} uds. por reponer`;
   $("#count-sheet-preview-hint").textContent = rows.length < preview.counts_submitted
     ? `Muestra de ${rows.length} recuentos. ${preview.adjustments_to_create ? "Los ajustes se registrarán en una sola transacción; si cambió el stock desde la descarga, se cancelará el lote completo." : "No hay ajustes nuevos para registrar."}`
     : preview.adjustments_to_create
@@ -1208,6 +1598,84 @@ function finishCountSheetPreview(confirmed) {
   resolve?.(confirmed);
 }
 
+function openMinimumStockPreview(preview, fileName) {
+  const rows = Array.isArray(preview.sample) ? preview.sample : [];
+  $("#minimum-stock-preview-summary").textContent =
+    `${fileName}: ${preview.items_submitted} filas · ${preview.changes_to_apply} mínimos por actualizar · ${preview.no_change} sin cambios · ${preview.skipped_blank_minimums} filas vacías omitidas`;
+  $("#minimum-stock-preview-hint").textContent = rows.length < preview.items_submitted
+    ? `Muestra de ${rows.length} filas. La actualización será atómica; si cambió el artículo, el código, la ubicación o el mínimo desde la descarga, se rechazará el lote completo.`
+    : "La actualización será atómica; si cambió el artículo, el código, la ubicación o el mínimo desde la descarga, se rechazará el lote completo.";
+  $("#minimum-stock-preview-rows").innerHTML = rows.map((row) =>
+    `<tr><td>${escapeHtml(row.location || "Sin ubicación")}</td><td>${escapeHtml(row.sku)}</td><td>${escapeHtml(row.name)}</td><td>${formatInteger(row.current_minimum)}</td><td>${formatInteger(row.target_minimum)}</td><td>${row.changed ? "Actualizar" : "Sin cambios"}</td></tr>`
+  ).join("");
+  $("#confirm-minimum-stock-import").disabled = preview.changes_to_apply === 0;
+  $("#confirm-minimum-stock-import").textContent = preview.changes_to_apply ? "Actualizar mínimos" : "Sin cambios";
+  return new Promise((resolve) => {
+    resolveMinimumStockPreview = resolve;
+    $("#minimum-stock-preview-dialog").showModal();
+    $("#cancel-minimum-stock-preview").focus();
+  });
+}
+
+function finishMinimumStockPreview(confirmed) {
+  const resolve = resolveMinimumStockPreview;
+  resolveMinimumStockPreview = null;
+  if ($("#minimum-stock-preview-dialog").open) $("#minimum-stock-preview-dialog").close();
+  resolve?.(confirmed);
+}
+
+function openLocationSheetPreview(preview, fileName) {
+  const rows = Array.isArray(preview.sample) ? preview.sample : [];
+  $("#location-sheet-preview-summary").textContent =
+    `${fileName}: ${preview.items_submitted} filas · ${preview.changes_to_apply} ubicaciones por actualizar · ${preview.no_change} sin cambios · ${preview.skipped_blank_locations} filas vacías omitidas`;
+  $("#location-sheet-preview-hint").textContent = rows.length < preview.items_submitted
+    ? `Muestra de ${rows.length} filas. La actualización será atómica; si cambió el artículo, el código o la ubicación desde la descarga, se rechazará el lote completo.`
+    : "La actualización será atómica; si cambió el artículo, el código o la ubicación desde la descarga, se rechazará el lote completo.";
+  $("#location-sheet-preview-rows").innerHTML = rows.map((row) =>
+    `<tr><td>${escapeHtml(row.sku)}</td><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.current_location || "Sin ubicación")}</td><td>${escapeHtml(row.target_location || "Sin ubicación")}</td><td>${row.changed ? "Actualizar" : "Sin cambios"}</td></tr>`
+  ).join("");
+  $("#confirm-location-sheet-import").disabled = preview.changes_to_apply === 0;
+  $("#confirm-location-sheet-import").textContent = preview.changes_to_apply ? "Actualizar ubicaciones" : "Sin cambios";
+  return new Promise((resolve) => {
+    resolveLocationSheetPreview = resolve;
+    $("#location-sheet-preview-dialog").showModal();
+    $("#cancel-location-sheet-preview").focus();
+  });
+}
+
+function finishLocationSheetPreview(confirmed) {
+  const resolve = resolveLocationSheetPreview;
+  resolveLocationSheetPreview = null;
+  if ($("#location-sheet-preview-dialog").open) $("#location-sheet-preview-dialog").close();
+  resolve?.(confirmed);
+}
+
+function openCrudStockSheetPreview(preview, fileName) {
+  const rows = Array.isArray(preview.sample) ? preview.sample : [];
+  $("#crud-stock-sheet-preview-summary").textContent =
+    `${fileName}: ${preview.items_submitted} filas · ${preview.changes_to_apply} stocks CRUD por actualizar · ${preview.no_change} sin cambios · ${preview.skipped_blank_stocks} filas vacías omitidas`;
+  $("#crud-stock-sheet-preview-hint").textContent = rows.length < preview.items_submitted
+    ? `Muestra de ${rows.length} filas. La actualización será atómica; no crea ni modifica movimientos del historial. Si cambió el stock CRUD, código o ubicación desde la descarga, se rechazará el lote completo.`
+    : "La actualización será atómica y no crea ni modifica movimientos del historial; se rechazará si cambió el stock CRUD, código o ubicación desde la descarga.";
+  $("#crud-stock-sheet-preview-rows").innerHTML = rows.map((row) =>
+    `<tr><td>${escapeHtml(row.location || "Sin ubicación")}</td><td>${escapeHtml(row.sku)}</td><td>${escapeHtml(row.name)}</td><td>${formatInteger(row.current_stock)}</td><td>${formatInteger(row.target_stock)}</td><td>${row.changed ? "Actualizar" : "Sin cambios"}</td></tr>`
+  ).join("");
+  $("#confirm-crud-stock-sheet-import").disabled = preview.changes_to_apply === 0;
+  $("#confirm-crud-stock-sheet-import").textContent = preview.changes_to_apply ? "Actualizar stock CRUD" : "Sin cambios";
+  return new Promise((resolve) => {
+    resolveCrudStockSheetPreview = resolve;
+    $("#crud-stock-sheet-preview-dialog").showModal();
+    $("#cancel-crud-stock-sheet-preview").focus();
+  });
+}
+
+function finishCrudStockSheetPreview(confirmed) {
+  const resolve = resolveCrudStockSheetPreview;
+  resolveCrudStockSheetPreview = null;
+  if ($("#crud-stock-sheet-preview-dialog").open) $("#crud-stock-sheet-preview-dialog").close();
+  resolve?.(confirmed);
+}
+
 $("#import-preview-dialog").addEventListener("close", () => {
   const resolve = resolveImportPreview;
   resolveImportPreview = null;
@@ -1224,6 +1692,30 @@ $("#count-sheet-preview-dialog").addEventListener("close", () => {
 $("#close-count-sheet-preview").addEventListener("click", () => finishCountSheetPreview(false));
 $("#cancel-count-sheet-preview").addEventListener("click", () => finishCountSheetPreview(false));
 $("#confirm-count-sheet-import").addEventListener("click", () => finishCountSheetPreview(true));
+$("#minimum-stock-preview-dialog").addEventListener("close", () => {
+  const resolve = resolveMinimumStockPreview;
+  resolveMinimumStockPreview = null;
+  resolve?.(false);
+});
+$("#close-minimum-stock-preview").addEventListener("click", () => finishMinimumStockPreview(false));
+$("#cancel-minimum-stock-preview").addEventListener("click", () => finishMinimumStockPreview(false));
+$("#confirm-minimum-stock-import").addEventListener("click", () => finishMinimumStockPreview(true));
+$("#location-sheet-preview-dialog").addEventListener("close", () => {
+  const resolve = resolveLocationSheetPreview;
+  resolveLocationSheetPreview = null;
+  resolve?.(false);
+});
+$("#close-location-sheet-preview").addEventListener("click", () => finishLocationSheetPreview(false));
+$("#cancel-location-sheet-preview").addEventListener("click", () => finishLocationSheetPreview(false));
+$("#confirm-location-sheet-import").addEventListener("click", () => finishLocationSheetPreview(true));
+$("#crud-stock-sheet-preview-dialog").addEventListener("close", () => {
+  const resolve = resolveCrudStockSheetPreview;
+  resolveCrudStockSheetPreview = null;
+  resolve?.(false);
+});
+$("#close-crud-stock-sheet-preview").addEventListener("click", () => finishCrudStockSheetPreview(false));
+$("#cancel-crud-stock-sheet-preview").addEventListener("click", () => finishCrudStockSheetPreview(false));
+$("#confirm-crud-stock-sheet-import").addEventListener("click", () => finishCrudStockSheetPreview(true));
 
 $("#import-items-csv").addEventListener("change", async (event) => {
   const input = event.currentTarget;
@@ -1322,7 +1814,8 @@ $("#count-sheet-import").addEventListener("change", async (event) => {
       countSheetImportActive = false;
     }
     const adjustmentUnits = BigInt(result.absolute_adjustment_units).toLocaleString("es-ES");
-    const message = `${result.adjustments_created} ajustes registrados · ${adjustmentUnits} uds. ajustadas; ${result.no_change} sin diferencia; ${result.already_applied} ya registrados; ${result.skipped_blank_counts} sin rellenar`;
+    const restockUnits = BigInt(result.units_to_restock_after).toLocaleString("es-ES");
+    const message = `${result.adjustments_created} ajustes registrados · ${adjustmentUnits} uds. ajustadas · ${result.low_stock_after_count} bajo mínimo tras recuentos nuevos · ${restockUnits} uds. por reponer; ${result.no_change} sin diferencia; ${result.already_applied} ya registrados; ${result.skipped_blank_counts} sin rellenar`;
     try {
       await refresh();
       status.textContent = message;
@@ -1341,6 +1834,168 @@ $("#count-sheet-import").addEventListener("change", async (event) => {
     } else {
       message = `No se pudo registrar el recuento: ${error.message}`;
     }
+    status.textContent = message;
+    showToast(message, true);
+  } finally {
+    input.disabled = false;
+    input.value = "";
+    input.focus({ preventScroll: true });
+  }
+});
+
+$("#minimum-stock-import").addEventListener("change", async (event) => {
+  const input = event.currentTarget;
+  const status = $("#minimum-stock-sheet-status");
+  const file = input.files?.[0];
+  if (!file) return;
+  if (file.size > 10_000_000) {
+    status.textContent = "No se pudo importar: la hoja supera 10 MB.";
+    showToast("La hoja de mínimos no puede superar 10 MB", true);
+    input.value = "";
+    return;
+  }
+  input.disabled = true;
+  status.textContent = "Validando mínimos…";
+  try {
+    const csvContent = await readCsvUtf8(file);
+    const preview = await api("/api/items/minimum-stock/preview", {
+      method: "POST",
+      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      body: csvContent,
+    });
+    const confirmed = await openMinimumStockPreview(preview, file.name);
+    if (!confirmed) {
+      status.textContent = "Actualización de mínimos cancelada.";
+      return;
+    }
+    status.textContent = "Actualizando mínimos…";
+    const result = await api("/api/items/minimum-stock/import", {
+      method: "POST",
+      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      body: csvContent,
+    });
+    const message = `${result.minimums_updated} mínimos actualizados · ${result.no_change} sin cambios · ${result.skipped_blank_minimums} filas vacías omitidas`;
+    try {
+      await refresh();
+      status.textContent = message;
+      showToast(message);
+    } catch {
+      const refreshError = `${message}, pero no se pudo actualizar la vista. Recarga la página.`;
+      status.textContent = refreshError;
+      showToast(refreshError, true);
+    }
+  } catch (error) {
+    const message = error instanceof TypeError
+      ? "No se pudo comunicar con el servidor para validar la hoja. Comprueba la conexión e inténtalo de nuevo."
+      : `No se pudieron actualizar los mínimos: ${error.message}`;
+    status.textContent = message;
+    showToast(message, true);
+  } finally {
+    input.disabled = false;
+    input.value = "";
+    input.focus({ preventScroll: true });
+  }
+});
+
+$("#location-sheet-import").addEventListener("change", async (event) => {
+  const input = event.currentTarget;
+  const status = $("#location-sheet-status");
+  const file = input.files?.[0];
+  if (!file) return;
+  if (file.size > 10_000_000) {
+    status.textContent = "No se pudo importar: la hoja supera 10 MB.";
+    showToast("La hoja de ubicaciones no puede superar 10 MB", true);
+    input.value = "";
+    return;
+  }
+  input.disabled = true;
+  status.textContent = "Validando ubicaciones…";
+  try {
+    const csvContent = await readCsvUtf8(file);
+    const preview = await api("/api/items/location-sheet/preview", {
+      method: "POST",
+      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      body: csvContent,
+    });
+    const confirmed = await openLocationSheetPreview(preview, file.name);
+    if (!confirmed) {
+      status.textContent = "Actualización de ubicaciones cancelada.";
+      return;
+    }
+    status.textContent = "Actualizando ubicaciones…";
+    const result = await api("/api/items/location-sheet/import", {
+      method: "POST",
+      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      body: csvContent,
+    });
+    const message = `${result.locations_updated} ubicaciones actualizadas · ${result.no_change} sin cambios · ${result.skipped_blank_locations} filas vacías omitidas`;
+    try {
+      await refresh();
+      status.textContent = message;
+      showToast(message);
+    } catch {
+      const refreshError = `${message}, pero no se pudo actualizar la vista. Recarga la página.`;
+      status.textContent = refreshError;
+      showToast(refreshError, true);
+    }
+  } catch (error) {
+    const message = error instanceof TypeError
+      ? "No se pudo comunicar con el servidor para validar la hoja. Comprueba la conexión e inténtalo de nuevo."
+      : `No se pudieron actualizar las ubicaciones: ${error.message}`;
+    status.textContent = message;
+    showToast(message, true);
+  } finally {
+    input.disabled = false;
+    input.value = "";
+    input.focus({ preventScroll: true });
+  }
+});
+
+$("#crud-stock-sheet-import").addEventListener("change", async (event) => {
+  const input = event.currentTarget;
+  const status = $("#crud-stock-sheet-status");
+  const file = input.files?.[0];
+  if (!file) return;
+  if (file.size > 10_000_000) {
+    status.textContent = "No se pudo importar: la hoja supera 10 MB.";
+    showToast("La hoja de stock CRUD no puede superar 10 MB", true);
+    input.value = "";
+    return;
+  }
+  input.disabled = true;
+  status.textContent = "Validando stocks CRUD…";
+  try {
+    const csvContent = await readCsvUtf8(file);
+    const preview = await api("/api/items/crud-stock/preview", {
+      method: "POST",
+      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      body: csvContent,
+    });
+    const confirmed = await openCrudStockSheetPreview(preview, file.name);
+    if (!confirmed) {
+      status.textContent = "Actualización de stock CRUD cancelada.";
+      return;
+    }
+    status.textContent = "Actualizando stock CRUD…";
+    const result = await api("/api/items/crud-stock/import", {
+      method: "POST",
+      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      body: csvContent,
+    });
+    const message = `${result.stocks_updated} stocks CRUD actualizados · ${result.no_change} sin cambios · ${result.skipped_blank_stocks} filas vacías omitidas`;
+    try {
+      await refresh();
+      status.textContent = message;
+      showToast(message);
+    } catch {
+      const refreshError = `${message}, pero no se pudo actualizar la vista. Recarga la página.`;
+      status.textContent = refreshError;
+      showToast(refreshError, true);
+    }
+  } catch (error) {
+    const message = error instanceof TypeError
+      ? "No se pudo comunicar con el servidor para validar la hoja. Comprueba la conexión e inténtalo de nuevo."
+      : `No se pudo actualizar el stock CRUD: ${error.message}`;
     status.textContent = message;
     showToast(message, true);
   } finally {
@@ -1383,12 +2038,17 @@ inventoryBody.addEventListener("change", async (event) => {
     locationInput.disabled = true;
     trackInventoryUpdate(true);
     try {
-      await api(`/api/items/${item.id}/location`, { method: "PATCH", body: JSON.stringify({ location }) });
+      await api(`/api/items/${item.id}/location`, {
+        method: "PATCH",
+        body: JSON.stringify({ location, expected_location: item.location || "" }),
+      });
       await refresh();
       showToast("Ubicación actualizada");
     } catch (error) {
-      showToast(error.message, true);
-      await refresh().catch(() => {});
+      if (!await showInlineInventoryConflict(error, item.id, "location", location)) {
+        showToast(error.message, true);
+        await refresh().catch(() => {});
+      }
     } finally {
       if (locationInput.isConnected) locationInput.disabled = false;
       trackInventoryUpdate(false);
@@ -1408,12 +2068,17 @@ inventoryBody.addEventListener("change", async (event) => {
     minimumInput.disabled = true;
     trackInventoryUpdate(true);
     try {
-      await api(`/api/items/${item.id}/minimum-stock`, { method: "PATCH", body: JSON.stringify({ minimum_stock: minimumStock }) });
+      await api(`/api/items/${item.id}/minimum-stock`, {
+        method: "PATCH",
+        body: JSON.stringify({ minimum_stock: minimumStock, expected_minimum_stock: item.minimum_stock }),
+      });
       await refresh();
       showToast("Stock mínimo actualizado");
     } catch (error) {
-      showToast(error.message, true);
-      await refresh().catch(() => {});
+      if (!await showInlineInventoryConflict(error, item.id, "minimum_stock", minimumStock)) {
+        showToast(error.message, true);
+        await refresh().catch(() => {});
+      }
     } finally {
       if (minimumInput.isConnected) minimumInput.disabled = false;
       trackInventoryUpdate(false);
@@ -1433,7 +2098,10 @@ inventoryBody.addEventListener("change", async (event) => {
   input.disabled = true;
   trackInventoryUpdate(true);
   try {
-    await api(`/api/crud/items/${item.id}/stock`, { method: "PATCH", body: JSON.stringify({ stock }) });
+    await api(`/api/crud/items/${item.id}/stock`, {
+      method: "PATCH",
+      body: JSON.stringify({ stock, expected_stock: item.crud_stock }),
+    });
     try {
       await refresh();
       showToast("Stock CRUD sobrescrito");
@@ -1441,10 +2109,83 @@ inventoryBody.addEventListener("change", async (event) => {
       showToast("Se guardó el stock, pero no se pudo actualizar la vista. Recarga la página.", true);
     }
   } catch (error) {
-    showToast(error.message, true);
-    await refresh().catch(() => {});
+    if (!await showInlineInventoryConflict(error, item.id, "crud_stock", stock)) {
+      showToast(error.message, true);
+      await refresh().catch(() => {});
+    }
   } finally {
     if (input.isConnected) input.disabled = false;
+    trackInventoryUpdate(false);
+  }
+});
+
+$("#inventory-conflict-reapply").addEventListener("click", async (event) => {
+  const pending = pendingInlineConflict;
+  if (!pending) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await refresh();
+  } catch (error) {
+    $("#inventory-conflict-message").textContent = "No se pudo actualizar el catálogo. Vuelve a intentarlo para revisar el valor vigente.";
+    showToast(error.message, true);
+    button.disabled = false;
+    return;
+  }
+  button.disabled = false;
+  if (pendingInlineConflict !== pending) return;
+  const item = items.find((row) => row.id === pending.itemId && !row.archived_at);
+  if (!item) {
+    $("#inventory-conflict-reapply").hidden = true;
+    $("#inventory-conflict-message").textContent = "El artículo ya no está activo. Actualiza la vista antes de continuar.";
+    return;
+  }
+  const currentValue = item[pending.field];
+  const labels = { location: "ubicación", minimum_stock: "stock mínimo", crud_stock: "stock CRUD" };
+  const display = (value) => pending.field === "location" ? value || "sin ubicación" : formatInteger(value);
+  $("#inventory-conflict-message").textContent = `${item.name}: ${labels[pending.field]} ahora es ${display(currentValue)}; tu cambio era ${display(pending.value)}.`;
+  $("#inventory-conflict-reapply").textContent = "Revisar y reaplicar";
+  if (currentValue === pending.value) {
+    pendingInlineConflict = null;
+    $("#inventory-conflict-panel").hidden = true;
+    showToast("El artículo ya tiene ese valor");
+    return;
+  }
+  if (!window.confirm(`El valor actual de ${labels[pending.field]} es ${display(currentValue)}. ¿Reaplicar ${display(pending.value)}?`)) return;
+
+  button.disabled = true;
+  trackInventoryUpdate(true);
+  let path;
+  let body;
+  if (pending.field === "location") {
+    path = `/api/items/${item.id}/location`;
+    body = { location: pending.value, expected_location: currentValue };
+  } else if (pending.field === "minimum_stock") {
+    path = `/api/items/${item.id}/minimum-stock`;
+    body = { minimum_stock: pending.value, expected_minimum_stock: currentValue };
+  } else {
+    path = `/api/crud/items/${item.id}/stock`;
+    body = { stock: pending.value, expected_stock: currentValue };
+  }
+  try {
+    await api(path, { method: "PATCH", body: JSON.stringify(body) });
+    if (pendingInlineConflict === pending) {
+      pendingInlineConflict = null;
+      $("#inventory-conflict-panel").hidden = true;
+    }
+    try {
+      await refresh();
+      showToast(`${labels[pending.field]} actualizado`);
+    } catch {
+      showToast("Se guardó el cambio, pero no se pudo actualizar la vista. Recarga la página.", true);
+    }
+  } catch (error) {
+    if (!await showInlineInventoryConflict(error, item.id, pending.field, pending.value)) {
+      showToast(error.message, true);
+      await refresh().catch(() => {});
+    }
+  } finally {
+    button.disabled = false;
     trackInventoryUpdate(false);
   }
 });
@@ -1483,6 +2224,10 @@ inventoryBody.addEventListener("click", async (event) => {
     if (!item || item.archived_at) return;
     const form = $("#item-form");
     form.dataset.itemId = String(item.id);
+    form.dataset.expectedSku = item.sku;
+    form.dataset.expectedName = item.name;
+    $("#item-conflict-note").hidden = true;
+    $("#reload-item-latest").hidden = true;
     form.elements.sku.value = item.sku;
     form.elements.name.value = item.name;
     updateCharacterCounts();
@@ -1580,6 +2325,10 @@ inventoryBody.addEventListener("click", async (event) => {
 
 $("#inventory-search").addEventListener("input", renderItems);
 $("#inventory-location-filter").addEventListener("change", renderItems);
+$("#share-inventory-view").addEventListener("click", async () => {
+  const copied = await copyToClipboard(shareInventoryView());
+  showToast(copied ? "Enlace de la vista copiado" : "No se pudo copiar el enlace", !copied);
+});
 $("#location-summary-button").addEventListener("click", renderLocationSummary);
 $("#location-summary-sort").addEventListener("change", () => {
   saveInventoryView();
@@ -1594,7 +2343,11 @@ $("#location-summary-rows").addEventListener("click", (event) => {
   if (condition) {
     $("#inventory-search").value = "";
     $("#inventory-differences-only").checked = condition === "differences";
+    $("#inventory-difference-direction").value = "";
     $("#inventory-low-stock-only").checked = condition === "low-stock";
+    $("#inventory-no-minimum-only").checked = condition === "no-minimum";
+    $("#inventory-zero-stock-only").checked = condition === "zero-stock";
+    $("#inventory-crud-zero-only").checked = condition === "crud-zero";
     $("#inventory-no-movements-only").checked = false;
   }
   $("#location-summary-dialog").close();
@@ -1615,8 +2368,22 @@ $("#inventory-search").addEventListener("keydown", (event) => {
 });
 $("#inventory-sort").addEventListener("change", renderItems);
 $("#inventory-differences-only").addEventListener("change", renderItems);
+$("#inventory-difference-direction").addEventListener("change", renderItems);
 $("#inventory-low-stock-only").addEventListener("change", renderItems);
+$("#inventory-no-minimum-only").addEventListener("change", renderItems);
+$("#inventory-zero-stock-only").addEventListener("change", renderItems);
+$("#inventory-crud-zero-only").addEventListener("change", renderItems);
 $("#inventory-no-movements-only").addEventListener("change", renderItems);
+const inventoryToolsMenu = $(".inventory-tools-menu");
+document.addEventListener("click", (event) => {
+  if (inventoryToolsMenu.open && !inventoryToolsMenu.contains(event.target)) inventoryToolsMenu.open = false;
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && inventoryToolsMenu.open) {
+    inventoryToolsMenu.open = false;
+    $(".inventory-tools-toggle").focus();
+  }
+});
 document.addEventListener("keydown", (event) => {
   if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) return;
   const target = event.target;
@@ -1793,6 +2560,9 @@ $("#rebuild-button").addEventListener("click", async () => {
   }
 });
 $("#projection-repair").addEventListener("click", () => $("#rebuild-button").click());
+$("#projection-problem-event").addEventListener("click", (event) => {
+  openEventDetails(event.currentTarget.dataset.eventDetails);
+});
 
 $("#refresh-data-button").addEventListener("click", async (event) => {
   manualRefreshActive = true;
@@ -1813,6 +2583,10 @@ $("#new-item-button").addEventListener("click", () => {
   form.reset();
   updateCharacterCounts();
   delete form.dataset.itemId;
+  delete form.dataset.expectedSku;
+  delete form.dataset.expectedName;
+  $("#item-conflict-note").hidden = true;
+  $("#reload-item-latest").hidden = true;
   form.elements.location.disabled = false;
   form.elements.minimum_stock.disabled = false;
   $("#item-location-field").hidden = false;
@@ -1822,6 +2596,24 @@ $("#new-item-button").addEventListener("click", () => {
   $("#save-item").textContent = "Crear artículo";
   $("#item-dialog").showModal();
   form.elements.sku.focus();
+});
+$("#reload-item-latest").addEventListener("click", () => {
+  const form = $("#item-form");
+  const item = items.find((row) => row.id === Number(form.dataset.itemId));
+  if (!item || item.archived_at) {
+    showToast("No se encontró el artículo activo para recargar", true);
+    return;
+  }
+  if (!window.confirm("¿Descartar el borrador y cargar el código y nombre actuales del artículo?")) return;
+  form.dataset.expectedSku = item.sku;
+  form.dataset.expectedName = item.name;
+  form.elements.sku.value = item.sku;
+  form.elements.name.value = item.name;
+  updateCharacterCounts();
+  $("#item-conflict-note").hidden = true;
+  $("#reload-item-latest").hidden = true;
+  form.elements.name.focus();
+  showToast("Se cargaron los valores actuales; puedes editarlos y guardar");
 });
 $("#demo-seed").addEventListener("click", async (event) => {
   const button = event.currentTarget;
@@ -1844,6 +2636,13 @@ $("#cancel-item").addEventListener("click", requestItemDialogClose);
 document.querySelectorAll("[data-close-event-dialog]").forEach((button) => {
   button.addEventListener("click", () => $("#event-dialog").close());
 });
+$("#copy-event-detail-id").addEventListener("click", async () => {
+  const eventId = $("#event-detail-id").textContent;
+  if (!eventId) return;
+  const copied = await copyToClipboard(eventId);
+  showToast(copied ? "UUID del movimiento copiado" : "No se pudo copiar el UUID", !copied);
+});
 restoreInventoryView();
+restoreSharedInventoryView();
 updateCharacterCounts();
 refresh().catch((error) => { inventoryBody.innerHTML = `<tr><td colspan="9" class="empty">${escapeHtml(error.message)}</td></tr>`; });
