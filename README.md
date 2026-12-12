@@ -1,73 +1,223 @@
 # Almacén de movimientos
 
-Demo de inventario para comparar un CRUD tradicional con un registro de eventos. El stock CRUD se puede sobrescribir; el stock de eventos se reconstruye sumando entradas, restando consumos y aplicando ajustes compensatorios. Los movimientos ya guardados no se editan ni se borran desde la aplicación.
+Aplicación web local para llevar el catálogo de un almacén y entender de dónde sale cada cifra de stock. Mantiene una referencia CRUD editable junto a un historial inmutable de entradas, consumos y ajustes; permite compararlos, conciliar recuentos físicos y trabajar con hojas CSV.
 
-## Ejecutar
+## Índice
 
-Requiere Python 3.10 o posterior. No necesita dependencias externas.
+- [Propósito y alcance](#propósito-y-alcance)
+- [Funcionalidad](#funcionalidad)
+- [Stack y decisiones de diseño](#stack-y-decisiones-de-diseño)
+- [Instalación](#instalación)
+- [Arranque y configuración](#arranque-y-configuración)
+- [Comprobar el funcionamiento](#comprobar-el-funcionamiento)
+- [Copias de seguridad y restauración](#copias-de-seguridad-y-restauración)
+- [Guía detallada de uso](#guía-detallada-de-uso)
+- [API](#api)
+- [Arquitectura y datos](#arquitectura-y-datos)
+- [Seguridad y límites conocidos](#seguridad-y-límites-conocidos)
+
+## Propósito y alcance
+
+El proyecto sirve para gestionar un almacén pequeño desde un solo equipo o una red local de confianza. Su objetivo principal es comparar dos formas de representar existencias:
+
+- **Stock CRUD:** cifra actual que se puede sobrescribir. Es útil como referencia, pero no conserva quién la cambió, cuándo ni por qué.
+- **Stock de eventos:** saldo derivado de movimientos registrados. Permite reconstruir la existencia y consultar el motivo y la secuencia de cada cambio.
+
+La aplicación mantiene ambas cifras separadas para que las diferencias sean visibles. No sincroniza una con la otra de forma automática.
+
+El alcance actual es **un almacén, cantidades enteras, catálogo pequeño y persistencia SQLite local**. Incluye catálogo, ubicaciones, mínimos, entradas, consumos, ajustes físicos, historial, conciliación, importación/exportación CSV y recuperación de copias.
+
+No incluye autenticación ni permisos, múltiples almacenes, borrado de artículos o eventos, contabilidad ni mensajería distribuida. El servidor escucha en loopback por defecto; no debe exponerse a Internet ni a una red no confiable sin diseñar autenticación, HTTPS y despliegue apropiado.
+
+## Funcionalidad
+
+- **Catálogo:** alta y edición de código, nombre, ubicación, mínimo y stock CRUD; archivado reversible; SKU único sin distinguir mayúsculas ni tildes.
+- **Movimientos:** registrar entradas, consumos y ajustes por recuento; vista previa del saldo; no se permiten saldos negativos; el historial guarda instantáneas de las etiquetas del artículo.
+- **Comparación y reposición:** diferencias por artículo y totales, stock bajo, artículos sin mínimo, sin movimientos o con stock cero; filtros por ubicación y listas de reposición.
+- **CSV:** plantilla de catálogo, previsualizaciones antes de importar y hojas de trabajo para recuentos, mínimos, ubicaciones y stock CRUD; exportación de inventario, historial, auditoría y resúmenes.
+- **Historial:** búsqueda y filtros por artículo, tipo, dirección, texto y fechas UTC; paginación, detalle con saldo anterior/posterior, UUID, enlaces compartibles y navegación entre eventos.
+- **Integridad:** auditoría de la proyección, exportación de incidencias y reconstrucción del stock derivado cuando el registro de eventos es reproducible.
+- **Copias:** descarga desde la interfaz, creación verificada por comando mientras el servidor funciona, validación y restauración fuera de línea con preservación de la base previa.
+- **Uso accesible:** navegación por teclado, foco visible, avisos de cambios sin guardar, actualización manual y al volver a una pestaña inactiva.
+
+## Stack y decisiones de diseño
+
+| Parte | Tecnología |
+| --- | --- |
+| Servidor y reglas de negocio | Python 3.10 o posterior, biblioteca estándar, `http.server` con `ThreadingHTTPServer` |
+| Persistencia | SQLite, módulo `sqlite3` incluido con Python |
+| Interfaz | HTML, CSS y JavaScript nativos, servidos desde `static/`; no requiere Node ni compilación |
+| Pruebas | `unittest` de la biblioteca estándar; Selenium y Chrome son opcionales para el recorrido de navegador |
+
+Decisiones principales:
+
+1. El stock de eventos es el historial; `stock_projection` es una proyección reconstruible para leer el saldo actual con rapidez.
+2. El stock CRUD permanece independiente. Cambiarlo no crea eventos; registrar movimientos no lo sobrescribe.
+3. Los eventos se guardan dentro de una transacción SQLite junto con la actualización de la proyección. Triggers impiden editar o borrar eventos desde la base normal.
+4. Cada evento tiene versión por artículo, UUID idempotente y snapshots de código, nombre y ubicación. Reintentar una misma operación no duplica el movimiento.
+5. Se usan enteros seguros para JavaScript y se rechazan cantidades fuera de rango o saldos negativos.
+6. Importaciones CSV se validan y previsualizan antes de confirmar; los lotes se aplican de forma atómica y comprueban que los datos de referencia no hayan cambiado.
+7. Los artículos se archivan en vez de borrarse para conservar vínculos e historial.
+8. La aplicación prioriza una instalación local sin servicios externos ni dependencias de ejecución. Esto simplifica el uso, pero no pretende ser una plataforma multiusuario de producción.
+
+Para más contexto sobre CRUD, event sourcing, proyecciones y sus garantías, consulta [la comparación de modelos](docs/comparacion.md).
+
+## Instalación
+
+### Requisitos
+
+- Python 3.10 o posterior.
+- Git para clonar el repositorio.
+- Un navegador moderno.
+- No se necesitan paquetes externos para arrancar la aplicación.
+
+### Clonar el proyecto
+
+```powershell
+git clone https://github.com/elkangri23/almacen-de-movimientos.git
+cd almacen-de-movimientos
+python --version
+```
+
+La base local se crea automáticamente al arrancar. Si quieres aislar la instalación de otras herramientas Python, puedes crear un entorno virtual (opcional):
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+En Linux o macOS:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+```
+
+No ejecutes `pip install` para el servidor: no hay dependencias de producción. Selenium solo se instala si se desea ejecutar la prueba opcional del navegador.
+
+## Arranque y configuración
+
+Desde la carpeta del proyecto, ejecuta:
 
 ```powershell
 python app.py
 ```
 
-Abre <http://127.0.0.1:8000>. La base SQLite se crea en `data/inventory.db` al iniciar. Para cambiar el puerto o la ubicación de la base:
+Abre <http://127.0.0.1:8000>. Detén el servidor con `Ctrl+C`. La base predeterminada es `data/inventory.db`; el directorio se crea al iniciar y está excluido de Git.
+
+Se pueden definir estas variables de entorno antes del arranque:
+
+| Variable | Predeterminado | Descripción |
+| --- | --- | --- |
+| `INVENTORY_HOST` | `127.0.0.1` | Dirección de escucha. Para IPv6 local usa `::1`. |
+| `INVENTORY_PORT` | `8000` | Puerto entero entre `1` y `65535`. |
+| `INVENTORY_DB` | `data/inventory.db` | Ruta del archivo SQLite. No puede estar vacía ni apuntar a un directorio. |
+
+Ejemplo PowerShell:
 
 ```powershell
+$env:INVENTORY_HOST = "127.0.0.1"
 $env:INVENTORY_PORT = "8080"
 $env:INVENTORY_DB = "C:\datos\almacen.db"
 python app.py
 ```
 
-El puerto configurado en `INVENTORY_PORT` debe ser un entero entre `1` y `65535`; el servidor valida esta opción al arrancar. `INVENTORY_DB` debe indicar una ruta de archivo SQLite; los valores vacíos y las rutas a directorios existentes se rechazan al iniciar. `INVENTORY_HOST` admite nombres de host y direcciones IPv4 o IPv6; usa `::1` para enlazar al loopback IPv6. El servidor se enlaza por defecto a `127.0.0.1` y valida `Host` con la dirección configurada; en loopback también acepta `localhost`, `127.0.0.1` y `::1`. `0.0.0.0` y `::` aceptan nombres arbitrarios y avisan que no hay autenticación configurada.
+Ejemplo Linux/macOS:
 
-Usa **Copia de seguridad SQLite** para descargar una copia completa del catálogo y el historial; el servidor comprueba su integridad antes de enviarla. El nombre del archivo incluye los primeros 12 caracteres de su SHA-256 y la respuesta incluye el valor completo en `X-Checksum-SHA256`. En PowerShell, comprueba el archivo con `Get-FileHash .\almacen-copia-*.sqlite -Algorithm SHA256`; los primeros 12 caracteres de `Hash` deben coincidir con el sufijo del nombre. Para restaurarla, detén el servidor y usa el comando fuera de línea documentado a continuación. Primero valida la copia con `--check`; la restauración exige escribir `RESTAURAR`, preserva la base actual en un archivo con marca de tiempo y luego sustituye la base configurada. Si ya existe un resguardo con ese nombre, conserva ambos y añade un número al nuevo archivo.
-
-También puedes crear copias mientras la aplicación está abierta, desde una tarea programada o desde la consola. El comando usa la API de backup de SQLite, valida la integridad y SHA-256 y no sobrescribe archivos existentes. Programa esta orden con el Programador de tareas de Windows o el planificador del sistema que uses; guarda la carpeta en otro disco o ubicación protegida.
-
-```powershell
-python backup_database.py --output-dir "C:\copias\almacen"
+```sh
+INVENTORY_HOST=127.0.0.1 INVENTORY_PORT=8080 INVENTORY_DB="$HOME/almacen.db" python3 app.py
 ```
 
-```powershell
-python restore_backup.py --check "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite"
-python restore_backup.py --check "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite" --report "C:\copias\informe-auditoria.json"
-python restore_backup.py "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite"
-python restore_backup.py --allow-inconsistent "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite"
-```
+El servidor comprueba `Host`, limita el tamaño de las peticiones y envía CSP y cabeceras de seguridad. Las direcciones comodín `0.0.0.0` y `::` aceptan conexiones de red y muestran un aviso: la aplicación no tiene autenticación. Úsalas solo después de resolver el acceso a la red.
 
-`--check` no modifica la base actual; valida integridad y esquema, migra una copia temporal y muestra el número de artículos, movimientos e incidencias de auditoría. Con `--report`, guarda atómicamente un informe JSON con el hash y los detalles por artículo; se niega a sobrescribir un archivo existente. La restauración requiere el servidor detenido; si la auditoría encuentra incidencias, las informa y conserva los eventos para revisarlos tras iniciar la aplicación.
+## Comprobar el funcionamiento
 
-Si solo está desfasada la proyección y el historial se puede reproducir, la herramienta la reconstruye en el archivo temporal sin cambiar los movimientos. Si los propios eventos son incoherentes, `--check` termina con error y la restauración normal se bloquea. Para conservar una copia así con fines de investigación, se puede usar `--allow-inconsistent`; requiere escribir `RESTAURAR` y después `RESTAURAR HISTORIAL INCOHERENTE`. No operes con los artículos afectados hasta resolver la auditoría. Si hay una copia anterior íntegra, restáurala sin esta opción.
+### Pruebas automatizadas
 
-Antes de depender del procedimiento, puedes ensayar una restauración en una base separada. Primero crea una copia; luego apunta `INVENTORY_DB` a un archivo temporal y ejecuta la restauración y su verificación. Esto no sustituye la base normal configurada en el equipo:
-
-```powershell
-$env:INVENTORY_DB = "$env:TEMP\almacen-restauracion-prueba.db"
-python restore_backup.py "C:\copias\almacen\almacen-copia-<fecha>-<sha256>.sqlite"
-$env:INVENTORY_DB = "$env:TEMP\almacen-restauracion-verificador.db"
-python restore_backup.py --check "$env:TEMP\almacen-restauracion-prueba.db"
-```
-
-El segundo comando comprueba la base restaurada, incluida su auditoría. Mantén el archivo de ensayo hasta confirmar la auditoría; después puedes retirarlo manualmente.
-
-El servidor aplica una CSP que limita scripts, estilos, fuentes y conexiones al mismo origen y bloquea iframes y workers; también envía cabeceras que impiden que otros sitios incrusten la aplicación y desactivan permisos de cámara, micrófono y geolocalización.
-
-## Verificar cambios
-
-Ejecuta la suite con la biblioteca estándar de Python; sus bases se crean en directorios temporales y no modifican el almacén local:
+Las pruebas estándar crean sus bases en directorios temporales; no modifican el almacén local:
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-Para probar el flujo completo en Chrome (alta de artículo, entrada y detalle del historial), instala la dependencia de desarrollo y ejecuta la suite opcional. Requiere Google Chrome y un ChromeDriver compatible disponible en `PATH`; puedes indicar otra ruta con `SELENIUM_CHROMEDRIVER`. No añade dependencias al servidor:
+La suite comprueba rutas HTTP, recursos estáticos, importación CSV, migraciones SQLite, restauración, informes de auditoría, concurrencia, idempotencia, versiones y reglas de stock.
+
+La prueba opcional en navegador recorre alta de artículo, entrada de stock, detalle del historial, cierre con Escape y búsqueda. Requiere Google Chrome, Selenium y un ChromeDriver compatible:
 
 ```powershell
 python -m pip install -r requirements-browser.txt
 python -m unittest discover -s browser_tests -v
 ```
 
-## Usar la demo
+Si el controlador no está en `PATH`, define `SELENIUM_CHROMEDRIVER` con su ruta. La dependencia Selenium es solo de desarrollo y no se necesita para ejecutar el servidor.
+
+### Prueba manual rápida sin tocar la base habitual
+
+Arranca una instancia aislada en otra base para familiarizarte con el flujo sin mezclar datos reales:
+
+```powershell
+$env:INVENTORY_DB = "$env:TEMP\almacen-prueba-manual.db"
+python app.py
+```
+
+En la interfaz, crea un artículo, registra una entrada, consulta su historial y verifica que el saldo de eventos aumentó. Registra un consumo y comprueba el nuevo saldo; registra después un ajuste indicando el recuento físico. Detén la instancia con `Ctrl+C`. Para volver a la base normal, cierra esa consola y abre otra sin `INVENTORY_DB` definido, o elimina la variable con `Remove-Item Env:INVENTORY_DB` antes de iniciar.
+
+## Copias de seguridad y restauración
+
+### Crear copias
+
+La interfaz ofrece **Copia de seguridad SQLite**. El servidor genera una copia coherente con la API de backup de SQLite, comprueba su integridad antes de enviarla y devuelve el SHA-256 completo en la cabecera `X-Checksum-SHA256`. El nombre del archivo incluye los primeros 12 caracteres del hash.
+
+También se puede crear una copia desde consola mientras el servidor sigue funcionando:
+
+```powershell
+python backup_database.py --output-dir "C:\copias\almacen"
+```
+
+El comando crea el directorio si hace falta, guarda un archivo con nombre único, verifica su integridad SQLite y calcula SHA-256. No sobrescribe copias previas. Programa el mismo comando en el Programador de tareas de Windows o en el planificador del sistema operativo y guarda las copias en otra unidad o ubicación protegida.
+
+Para comprobar una descarga manual en PowerShell, compara el sufijo del archivo con el hash calculado:
+
+```powershell
+Get-FileHash "C:\copias\almacen\almacen-copia-*.sqlite" -Algorithm SHA256
+```
+
+Los primeros 12 caracteres de `Hash` deben coincidir con el sufijo del nombre. Para una revisión más completa antes de restaurar, usa el validador descrito abajo.
+
+### Validar y restaurar
+
+La restauración se hace fuera de línea. Detén el servidor y ejecuta los comandos desde la carpeta del proyecto. `--check` valida la integridad y el esquema, prepara migraciones en una copia temporal y audita el historial sin modificar la base configurada:
+
+```powershell
+$backup = "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite"
+python restore_backup.py --check $backup
+python restore_backup.py --check $backup --report "C:\copias\informe-auditoria.json"
+```
+
+El informe JSON guarda el hash y las incidencias encontradas y no sobrescribe un archivo existente. Si la copia es válida, restaura con:
+
+```powershell
+python restore_backup.py $backup
+```
+
+La herramienta pide escribir `RESTAURAR`, preserva la base anterior y sus archivos auxiliares, y sustituye la base configurada en `INVENTORY_DB` (o `data/inventory.db`). Si ya hay un resguardo con ese nombre, el nuevo recibe un número en el sufijo. Mantén el servidor detenido durante todo el procedimiento y reinícialo al terminar.
+
+Si solo está desfasada la proyección y los eventos son coherentes, se reconstruye en el archivo temporal. Si los propios eventos son incoherentes, la restauración normal se bloquea. `--allow-inconsistent` requiere una segunda confirmación y solo sirve para preservar una copia de investigación; no es una reparación ni permite seguir operando con seguridad. Si no existe copia íntegra, revisa la auditoría y acuerda un recuento físico y un procedimiento trazable antes de modificar eventos.
+
+### Simulacro en una base separada
+
+Antes de depender de una copia, se puede ensayar la restauración sin tocar el almacén habitual. Usa un archivo distinto para el destino del simulacro y otro para validar el resultado:
+
+```powershell
+$env:INVENTORY_DB = "$env:TEMP\almacen-restauracion-prueba.db"
+python restore_backup.py "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite"
+$env:INVENTORY_DB = "$env:TEMP\almacen-restauracion-verificador.db"
+python restore_backup.py --check "$env:TEMP\almacen-restauracion-prueba.db"
+```
+
+La segunda orden valida la base restaurada, incluida su auditoría. Conserva el archivo del simulacro hasta confirmar el resultado; después puedes retirarlo manualmente.
+
+## Guía detallada de uso
 
 1. Crea un artículo con su código y nombre. Los códigos no pueden repetirse aunque cambien las mayúsculas o las tildes. Si el diálogo tiene datos sin guardar, el navegador avisa antes de cerrar.
 2. Edita directamente la cifra de la columna CRUD y sal del campo para sobrescribir el stock de referencia. Se avisa antes de cerrar si quedan cambios de ubicación, stock CRUD o mínimo sin guardar.
@@ -75,9 +225,15 @@ python -m unittest discover -s browser_tests -v
 4. Si el recuento físico difiere, indica el stock real en **Ajustar stock**. Se añade un evento `ADJUSTMENT` con la diferencia y el motivo.
 5. Pulsa **Reconstruir proyección** para volver a calcular el stock desde todos los eventos guardados.
 
+### Preparar el catálogo y cargar datos
+
 En un almacén vacío, **Cargar ejemplo** crea tres artículos y varios movimientos para explorar la comparación desde el primer momento. Solo aparece mientras el catálogo está vacío; SQLite guarda el escenario completo en una sola transacción. Para cargar un catálogo, descarga **Plantilla CSV**, rellena `codigo` y `articulo` y, si hace falta, `ubicacion`, `stock_crud`, `stock_eventos` y `stock_minimo`. **Importar CSV** valida el archivo y muestra el resumen y las primeras filas antes de pedir confirmación; si una fila es inválida o un código ya existe, no modifica el catálogo. Tras crear o importar artículos, la vista vuelve al catálogo activo sin filtros para mostrarlos. El stock inicial de eventos se registra como una entrada de apertura.
 
+### Panel, catálogo y filtros
+
 El resumen compara el total de unidades activas según eventos y CRUD, muestra cuántos artículos tienen diferente stock entre ambos y cuántos están bajo el mínimo. La tarjeta **Stock bajo** muestra también las unidades totales que harían falta para alcanzar los mínimos configurados, sumadas sin perder precisión. Los totales se compactan para mostrarlos y conservan sus cifras exactas para el lector de pantalla y la ayuda emergente. La tarjeta **Artículos** vuelve al catálogo activo completo, limpia búsqueda y filtros y conserva el orden. Las tarjetas **Diferencias** y **Stock bajo** activan los filtros correspondientes y llevan al inventario. El botón **Limpiar filtros**, junto a los controles del inventario, restablece la búsqueda y los filtros, incluidas las vistas archivadas, sin cambiar el orden seleccionado. Pulsa `/` fuera de campos editables y diálogos para enfocar la búsqueda del inventario o la del historial cuando esa sección esté visible. El foco del teclado se marca de forma visible y la interfaz respeta la preferencia del sistema para reducir el movimiento. Cada artículo puede tener ubicación y stock mínimo, editables en la tabla; el mínimo `0` desactiva el aviso. Se marca para reposición cuando el stock de eventos es inferior al mínimo. La acción **Reponer** prepara una entrada por la diferencia hasta ese mínimo; revisa el movimiento y guárdalo desde el formulario. El botón **±** de cada fila selecciona el artículo y enfoca cantidad en el formulario de movimientos; usa el selector para elegir entrada o consumo. Al seleccionar un artículo en el formulario de movimiento o de ajuste, se muestra el stock actual de eventos y, si existe, su mínimo configurado; en **Ajustar stock**, el formulario explica además que debes introducir el recuento físico para calcular la diferencia. Archivar un artículo pide confirmación; puedes restaurarlo después y su historial se conserva. En la vista archivada se muestra la fecha UTC de archivo y se pueden ordenar los registros por los más recientes. La exportación de comparación incluye esa fecha en la columna `archivado_en_utc`. También puedes ordenar por la fecha UTC del último movimiento; los artículos sin movimientos aparecen al final. Al restaurarlo, la vista vuelve al catálogo activo sin filtros para mostrarlo. Los artículos archivados no admiten nuevas operaciones. En el inventario puedes buscar por nombre, código o ubicación; ordenar por nombre, código, ubicación, stock CRUD, stock de eventos y stock mínimo ascendente o descendente, stock bajo por mayor déficit, CRUD por encima de eventos, eventos por encima de CRUD, mayor diferencia absoluta, último movimiento o fecha de archivo; y filtrar diferencias, stock bajo, artículos sin mínimo configurado, sin stock de eventos o con stock CRUD en cero. El selector **Sentido de diferencia** limita el catálogo a los artículos cuyo stock CRUD supera al de eventos o viceversa, y ese criterio también se aplica a las exportaciones CSV y hojas de trabajo. La búsqueda ignora mayúsculas y tildes. El catálogo conserva sus filtros y orden, y el historial recuerda artículo, tipo, dirección, búsqueda, fechas y tamaño de página en el navegador.
+
+### Ubicaciones y resúmenes
 
 El orden **Ubicación A–Z** agrupa el catálogo por estantería y deja las ubicaciones vacías al final; la exportación CSV respeta el mismo orden.
 
@@ -95,6 +251,8 @@ El filtro **Sin stock** muestra y exporta artículos cuyo saldo de eventos es ce
 
 El filtro **Sin mínimo** localiza los artículos con `stock_minimo = 0`, para revisar los que no generan alertas de reposición; también se aplica a la comparación CSV y a la hoja de recuento.
 
+### Movimientos, validaciones y accesibilidad
+
 Los selectores de movimiento y ajuste muestran código, nombre, ubicación si existe y stocks de eventos y CRUD; marcan los artículos que están por debajo del mínimo.
 
 Las vistas previas de movimientos y ajustes muestran la diferencia prevista entre CRUD y eventos; estas operaciones registran cambios en el historial sin modificar el stock CRUD.
@@ -107,6 +265,8 @@ Cuando hay artículos bajo el mínimo, **Lista de reposición CSV** muestra cuá
 
 **Ver resumen por ubicación** abre una tabla de existencias activas por estantería, con totales CRUD, eventos y stock mínimo, artículos con stock CRUD cero o stock de eventos cero, y artículos sin mínimo configurado, diferencia neta, artículos por conciliar y unidades por reponer. Ordena la tabla alfabéticamente, por cantidad de artículos, stocks CRUD y eventos, artículos con CRUD o eventos en cero, mínimo, artículos sin mínimo, reposición pendiente o diferencias; la selección se guarda en este navegador y se aplica a la descarga CSV. Pulsa una ubicación para filtrar el catálogo; pulsa los recuentos de diferencias, stock bajo, stock cero, CRUD cero o artículos sin mínimo para abrir esa estantería con el filtro correspondiente. **Resumen de ubicaciones CSV** incluye una fila final de total activo, compara ubicaciones sin distinguir mayúsculas ni tildes y deja los artículos sin ubicación al final.
 
+### Recuentos y operaciones CSV por lotes
+
 **Hoja de recuento CSV** descarga hasta 10.000 artículos activos por ubicación y código y respeta la búsqueda, la ubicación y los filtros de diferencias, stock bajo, sin mínimo, stock cero y artículos sin movimientos seleccionados. Incluye stock de eventos, versión y mínimo de referencia, además de columnas para el recuento físico y observaciones. Para catálogos más grandes, combina los filtros o descarga hojas por estantería. **Importar recuento CSV** muestra una vista previa del ajuste, el total de unidades por reponer y cuántos artículos de los recuentos nuevos quedarían bajo su mínimo; después registra en una sola transacción los ajustes necesarios. Las filas sin recuento se omiten, los cambios ya registrados no se duplican y se rechaza el lote si cambió el stock, el código o la ubicación desde que se descargó la hoja. Las importaciones CSV rechazan bytes que no formen UTF-8 válido, evitando procesar silenciosamente texto alterado.
 
 **Hoja de mínimos CSV** descarga hasta 10.000 artículos activos y respeta búsqueda, ubicación y filtros seleccionados de diferencias, stock bajo, sin mínimo, stock cero y sin movimientos. Conserva el mínimo descargado como referencia; rellena `stock_minimo_nuevo` y deja en blanco las filas que no quieras modificar. **Importar mínimos CSV** previsualiza los cambios y los aplica juntos en una sola transacción. Las filas vacías se omiten; si cambió el artículo, el código, la ubicación o el mínimo desde que se descargó la hoja, se rechaza el lote completo.
@@ -115,6 +275,8 @@ Cuando hay artículos bajo el mínimo, **Lista de reposición CSV** muestra cuá
 
 **Hoja de stock CRUD CSV** permite sobrescribir por lote el stock de referencia, respetando búsqueda, ubicación y filtros seleccionados de diferencias, stock bajo, sin mínimo, stock cero y sin movimientos. Rellena `stock_crud_nuevo`; las filas sin valor se omiten. La vista previa compara el valor actual con el nuevo y la importación atómica comprueba también código y ubicación. Estos cambios actualizan la referencia CRUD y no generan movimientos ni alteran el stock de eventos.
 
+### Actualización, conflictos e integridad
+
 **Actualizar datos** vuelve a consultar inventario, proyección e historial conservando los filtros actuales; muestra la hora local de la última actualización o un error si no se pudo completar. Úsalo para ver cambios guardados desde otra sesión. Al regresar a la pestaña tras 30 segundos o más en segundo plano, se actualizan automáticamente si no hay diálogos, ediciones, operaciones pendientes ni otra actualización en curso.
 
 Si la auditoría de la proyección detecta incidencias, el aviso permite abrir el detalle del primer movimiento con saldo negativo, versión incorrecta o datos incoherentes, y descargar el informe CSV completo con versiones, saldos e identificadores para revisar.
@@ -122,6 +284,8 @@ Si la auditoría de la proyección detecta incidencias, el aviso permite abrir e
 Cuando hay diferencias entre el stock CRUD y el de eventos, **Lista de conciliación CSV** muestra cuántos artículos y unidades incluirá y descarga esas discrepancias de artículos activos, ordenadas por magnitud descendente.
 
 Las herramientas CSV también ofrecen listas separadas para artículos donde CRUD supera eventos y donde eventos supera CRUD, para revisar cada sentido de la diferencia por separado.
+
+### Historial y búsqueda de movimientos
 
 Al cargar páginas anteriores del historial, se anuncia cuántos movimientos se añadieron; **Volver a los más recientes** vuelve a cargar la primera página con los filtros activos y devuelve el foco al título.
 
@@ -210,19 +374,44 @@ En el CSV, `item_id` identifica de forma estable el artículo, mientras `codigo`
 
 En la comparación de existencias, `diferencia_crud_menos_eventos` es `stock_crud - stock_eventos`; un valor positivo significa que el CRUD muestra más unidades.
 
-## Estructura
+## Arquitectura y datos
 
-- `app.py`: servidor HTTP, API, reglas de dominio y persistencia SQLite.
-- `backup_database.py` y `restore_backup.py`: creación, validación y recuperación local de copias SQLite.
-- `static/`: interfaz web sin compilación ni dependencias JavaScript.
-- `data/`: base local creada al arrancar (ignorada por Git).
+El servidor sirve la interfaz estática y una API JSON/CSV desde el mismo origen. Las peticiones de lectura usan SQLite; las escrituras relevantes se ejecutan en transacciones. Si SQLite está ocupado, la API responde `503` con `Retry-After`; la interfaz reintenta una vez consultas GET y evita repetir escrituras automáticamente.
 
-La proyección actual se actualiza en la misma transacción que el evento. Su reconstrucción lee el registro ordenado y reemplaza la proyección conservando la versión más alta guardada. Triggers de SQLite impiden actualizar o borrar eventos. La auditoría comprueba que el saldo nunca sea negativo, que cantidades y objetivos respeten el rango seguro y que coincidan con el tipo de evento; si el historial contiene datos que impiden reproducirlo con seguridad, se bloquea la reconstrucción. Las versiones fuera de secuencia y otros eventos incoherentes se informan aparte de las divergencias de proyección; el registro inmutable requiere reparación manual y reconstruir la proyección no corrige esos eventos. La tabla CRUD usa una columna independiente y no genera eventos, para que la comparación muestre claramente lo que se pierde al sobrescribir el valor.
+### Modelo de datos
 
-La comparación de consultas, garantías y costes está en [`docs/comparacion.md`](docs/comparacion.md).
+- `items`: catálogo, metadatos, stock CRUD, mínimo y fecha de archivo.
+- `stock_events`: registro inmutable de entradas, consumos y ajustes, con UUID, versión, motivo, fecha UTC y snapshots del artículo.
+- `stock_projection`: saldo y versión actuales reconstruidos desde el registro. Se actualiza en la misma transacción que cada evento.
 
-El resumen de lo implementado y las tareas pendientes está en [`docs/estado-proyecto.md`](docs/estado-proyecto.md).
+El orden canónico para reproducir los movimientos es el identificador creciente asignado por SQLite. `RECEIPT` suma, `CONSUMPTION` resta y `ADJUSTMENT` aplica la diferencia firmada hasta un stock contado. Las versiones crecen por artículo; el `schema_version` actual es `1`. El UUID sirve como clave idempotente.
 
-## Alcance del prototipo
+Al iniciar, la aplicación aplica las migraciones necesarias de forma aditiva. En una base antigua que no guardaba snapshots, inicializa las etiquetas históricas con los datos actuales del artículo; a partir de entonces, cada movimiento conserva sus propias etiquetas.
 
-Un almacén, cantidades enteras, catálogo pequeño y persistencia local. No incluye autenticación, múltiples almacenes, borrado de artículos, contabilidad ni mensajería distribuida.
+Una reconstrucción de proyección corrige una proyección desfasada si los eventos siguen siendo coherentes. No modifica ni arregla eventos inválidos. Si el historial es incoherente, la interfaz muestra la auditoría y bloquea la reconstrucción insegura; se debe recuperar una copia íntegra o acordar una reparación trazable basada en un recuento físico.
+
+### Estructura del repositorio
+
+- `app.py`: servidor HTTP, API, validaciones, dominio, migraciones y persistencia.
+- `static/`: interfaz HTML, JavaScript y hojas de estilo.
+- `backup_database.py`: crear y verificar una copia SQLite sin detener el servidor.
+- `restore_backup.py`: validar, auditar y restaurar copias fuera de línea.
+- `tests/`: pruebas automáticas sin base de datos persistente.
+- `browser_tests/`: recorrido opcional con Selenium.
+- `docs/comparacion.md`: decisiones y diferencias entre CRUD y registro de eventos.
+- `docs/estado-proyecto.md`: estado, límites conocidos y cobertura.
+
+## Seguridad y límites conocidos
+
+La configuración predeterminada enlaza solo a loopback, pero no hay usuarios, contraseñas ni permisos. No publiques el servidor en Internet ni lo uses como servicio multiusuario sin diseñar previamente autenticación, HTTPS, despliegue y operación de copias. SQLite y el servidor integrado son adecuados para el prototipo local, no sustituyen una plataforma de producción.
+
+Los triggers protegen la inmutabilidad frente a escrituras normales a través de la aplicación; una persona con acceso al archivo SQLite puede alterar directamente datos o esquema. Protege el archivo y las copias con los permisos del sistema operativo.
+
+Si no existe una copia íntegra y el registro de eventos está dañado, la recuperación requiere revisar la auditoría, contar físicamente y definir cómo registrar una corrección con trazabilidad. El software no borra ni reescribe eventos de manera automática.
+
+Las cantidades son enteros (`0` a `9007199254740991` para saldos y mínimos). El prototipo asume un catálogo pequeño y un solo almacén. La cobertura opcional de navegador no incluye todos los filtros avanzados y caminos de teclado.
+
+## Documentación relacionada
+
+- [Comparación de CRUD y registro de eventos](docs/comparacion.md)
+- [Estado del proyecto y pendientes](docs/estado-proyecto.md)
