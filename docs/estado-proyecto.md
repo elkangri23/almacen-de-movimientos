@@ -18,8 +18,8 @@ Almacén de movimientos es una aplicación web local de inventario en Python 3.1
 ## Estado de preparación local
 
 - **Uso local:** no quedan bloqueos funcionales conocidos para operar un almacén local. La guía incluye crear copias mientras el servidor funciona, validarlas, restaurarlas y ensayar la recuperación en una base separada.
-- **Cobertura automatizada:** hay dieciocho pruebas aisladas de API HTTP, importación CSV, migraciones, restauración, concurrencia e invariantes. La prueba opcional de navegador cubre alta, entrada, detalle, búsqueda y Escape; otros filtros y caminos de teclado no tienen cobertura de navegador.
-- **Registro corrupto sin copia íntegra:** no existe reparación automática. Hay que preservar la base, revisar el informe de auditoría y acordar un recuento físico y un procedimiento trazable antes de modificar eventos. La aplicación bloquea la reconstrucción insegura y no borra el historial.
+- **Cobertura automatizada:** hay dieciocho pruebas aisladas de API HTTP, importación CSV, migraciones, restauración, concurrencia e invariantes. El recorrido opcional de navegador cubre filtros de ubicación, diferencia, stock bajo/cero y sin movimientos, filtros de tipo/dirección/fecha del historial, atajos `/`, Escape y flechas del detalle. Quedan controles y combinaciones adicionales sin automatizar.
+- **Registro corrupto sin copia íntegra:** el [procedimiento de recuperación](recuperacion-registro-corrupto.md) conserva la base antigua como evidencia, requiere manifiesto y recuento físico verificado y crea una base nueva con saldos de apertura trazables. No reescribe el historial antiguo ni permite recuperar hechos que no consten en fuentes fiables.
 
 ## Fuera del alcance actual
 

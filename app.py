@@ -414,7 +414,7 @@ def prepare_items_csv(content: str) -> tuple[list[dict], list[str]]:
             raise DomainError("El CSV debe incluir las columnas codigo y articulo")
         recognized_headers = required | {
             "ubicacion", "stock_crud", "stock_eventos", "stock_minimo", "item_id",
-            "stock_bajo", "archivado", "diferencia_crud_menos_eventos", "version_eventos",
+            "motivo_stock_inicial", "stock_bajo", "archivado", "diferencia_crud_menos_eventos", "version_eventos",
         }
         ignored_headers = [
             original_headers[index].strip()
@@ -460,6 +460,11 @@ def prepare_items_csv(content: str) -> tuple[list[dict], list[str]]:
                 if not 0 <= number <= MAX_SAFE_INTEGER:
                     raise DomainError(f"Fila {line_number}: {field_name} debe estar entre 0 y {MAX_SAFE_INTEGER}")
                 row_values[column] = number
+
+            opening_reason = values.get("motivo_stock_inicial", "")
+            if len(opening_reason) > 240:
+                raise DomainError(f"Fila {line_number}: motivo_stock_inicial admite hasta 240 caracteres")
+            row_values["motivo_stock_inicial"] = opening_reason
 
             normalized_sku = normalize_search_text(sku)
             if normalized_sku in batch_skus:
@@ -526,7 +531,8 @@ def import_items_csv(db: sqlite3.Connection, content: str) -> dict:
                     """INSERT INTO stock_events(event_id, item_id, version, schema_version, event_type,
                        quantity, target_stock, reason, occurred_at, item_sku, item_name, item_location)
                        VALUES (?, ?, 1, 1, 'RECEIPT', ?, NULL, ?, ?, ?, ?, ?)""",
-                    (str(uuid.uuid4()), item_id, event_stock, "Stock inicial importado desde CSV", stamp,
+                    (str(uuid.uuid4()), item_id, event_stock,
+                     row["motivo_stock_inicial"] or "Stock inicial importado desde CSV", stamp,
                      row["sku"], row["name"], row["location"]),
                 )
                 events_created += 1
@@ -2382,6 +2388,7 @@ class Handler(BaseHTTPRequestHandler):
                     output = io.StringIO(newline="")
                     csv.writer(output).writerow([
                         "codigo", "articulo", "ubicacion", "stock_crud", "stock_eventos", "stock_minimo",
+                        "motivo_stock_inicial",
                     ])
                     self.send_csv(output.getvalue(), "plantilla-articulos.csv")
                 elif path == "/api/events/export.csv":

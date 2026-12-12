@@ -34,7 +34,7 @@ No incluye autenticación ni permisos, múltiples almacenes, borrado de artícul
 - **Catálogo:** alta y edición de código, nombre, ubicación, mínimo y stock CRUD; archivado reversible; SKU único sin distinguir mayúsculas ni tildes.
 - **Movimientos:** registrar entradas, consumos y ajustes por recuento; vista previa del saldo; no se permiten saldos negativos; el historial guarda instantáneas de las etiquetas del artículo.
 - **Comparación y reposición:** diferencias por artículo y totales, stock bajo, artículos sin mínimo, sin movimientos o con stock cero; filtros por ubicación y listas de reposición.
-- **CSV:** plantilla de catálogo, previsualizaciones antes de importar y hojas de trabajo para recuentos, mínimos, ubicaciones y stock CRUD; exportación de inventario, historial, auditoría y resúmenes.
+- **CSV:** plantilla de catálogo (con motivo opcional para el stock de apertura), previsualizaciones antes de importar y hojas de trabajo para recuentos, mínimos, ubicaciones y stock CRUD; exportación de inventario, historial, auditoría y resúmenes.
 - **Historial:** búsqueda y filtros por artículo, tipo, dirección, texto y fechas UTC; paginación, detalle con saldo anterior/posterior, UUID, enlaces compartibles y navegación entre eventos.
 - **Integridad:** auditoría de la proyección, exportación de incidencias y reconstrucción del stock derivado cuando el registro de eventos es reproducible.
 - **Copias:** descarga desde la interfaz, creación verificada por comando mientras el servidor funciona, validación y restauración fuera de línea con preservación de la base previa.
@@ -142,7 +142,7 @@ python -m unittest discover -s tests -v
 
 La suite comprueba rutas HTTP, recursos estáticos, importación CSV, migraciones SQLite, restauración, informes de auditoría, concurrencia, idempotencia, versiones y reglas de stock.
 
-La prueba opcional en navegador recorre alta de artículo, entrada de stock, detalle del historial, cierre con Escape y búsqueda. Requiere Google Chrome, Selenium y un ChromeDriver compatible:
+La prueba opcional en navegador recorre alta y entrada desde la interfaz, filtros de ubicación, diferencias, mínimos y saldos, filtros del historial por tipo/dirección/periodo, y los atajos `/`, Escape y flechas para enfocar búsquedas, borrar consultas y navegar por el detalle. Requiere Google Chrome, Selenium y un ChromeDriver compatible:
 
 ```powershell
 python -m pip install -r requirements-browser.txt
@@ -227,7 +227,7 @@ La segunda orden valida la base restaurada, incluida su auditoría. Conserva el 
 
 ### Preparar el catálogo y cargar datos
 
-En un almacén vacío, **Cargar ejemplo** crea tres artículos y varios movimientos para explorar la comparación desde el primer momento. Solo aparece mientras el catálogo está vacío; SQLite guarda el escenario completo en una sola transacción. Para cargar un catálogo, descarga **Plantilla CSV**, rellena `codigo` y `articulo` y, si hace falta, `ubicacion`, `stock_crud`, `stock_eventos` y `stock_minimo`. **Importar CSV** valida el archivo y muestra el resumen y las primeras filas antes de pedir confirmación; si una fila es inválida o un código ya existe, no modifica el catálogo. Tras crear o importar artículos, la vista vuelve al catálogo activo sin filtros para mostrarlos. El stock inicial de eventos se registra como una entrada de apertura.
+En un almacén vacío, **Cargar ejemplo** crea tres artículos y varios movimientos para explorar la comparación desde el primer momento. Solo aparece mientras el catálogo está vacío; SQLite guarda el escenario completo en una sola transacción. Para cargar un catálogo, descarga **Plantilla CSV**, rellena `codigo` y `articulo` y, si hace falta, `ubicacion`, `stock_crud`, `stock_eventos`, `stock_minimo` y `motivo_stock_inicial`. Este último campo opcional define el motivo de la entrada de apertura cuando el stock de eventos inicial es mayor que cero; si se omite, se usa un motivo predeterminado. **Importar CSV** valida el archivo y muestra el resumen y las primeras filas antes de pedir confirmación; si una fila es inválida o un código ya existe, no modifica el catálogo. Tras crear o importar artículos, la vista vuelve al catálogo activo sin filtros para mostrarlos. El stock inicial de eventos se registra como una entrada de apertura.
 
 ### Panel, catálogo y filtros
 
@@ -343,7 +343,7 @@ La interfaz usa la misma API JSON que se puede consultar directamente. Si otra p
 | `GET` | `/api/locations/export.csv` | Resumen CSV de artículos activos, agrupados por ubicación normalizada; incluye los recuentos de stock CRUD cero, stock de eventos cero y artículos sin mínimo, y admite `sort` (`location`, `items`, `crud`, `stock`, `zero-stock`, `crud-zero`, `minimum`, `no-minimum`, `restock` o `differences`) |
 | `GET` | `/api/items/template.csv` | Descargar plantilla CSV para importar artículos |
 | `POST` | `/api/items/import.csv/preview` | Validar hasta 500 artículos sin escribirlos; devuelve un resumen con totales exactos, columnas desconocidas y una muestra de hasta cinco filas |
-| `POST` | `/api/items/import.csv` | Importar hasta 500 artículos y 10.000 filas desde CSV UTF-8 (con o sin BOM, separado por coma o punto y coma; normaliza encabezados y devuelve `ignored_columns` para columnas desconocidas; máx. 1 MB), de forma atómica |
+| `POST` | `/api/items/import.csv` | Importar hasta 500 artículos y 10.000 filas desde CSV UTF-8 (con o sin BOM, separado por coma o punto y coma; normaliza encabezados y devuelve `ignored_columns` para columnas desconocidas; máx. 1 MB), de forma atómica; `motivo_stock_inicial` opcional (máx. 240 caracteres) personaliza el motivo de la entrada inicial |
 | `POST` | `/api/items` | Crear artículo: `{"sku":"CAFE-01","name":"Café","location":"A-01","minimum_stock":5}` |
 | `POST` | `/api/demo/seed` | Crear un escenario de ejemplo; solo funciona con el catálogo vacío |
 | `GET` | `/api/events` | Página de 50 eventos por defecto; admite `item_id`, `type`, `direction=in|out`, `q`, `from`, `to`, `limit` (máx. 100) y `before_id`; devuelve cursor, total global y coincidencias filtradas. `in` incluye entradas y ajustes positivos; `out`, consumos y ajustes negativos. La interfaz permite elegir 25, 50 o 100 y muestra cuántos están cargados del total coincidente |
@@ -411,7 +411,10 @@ Si no existe una copia íntegra y el registro de eventos está dañado, la recup
 
 Las cantidades son enteros (`0` a `9007199254740991` para saldos y mínimos). El prototipo asume un catálogo pequeño y un solo almacén. La cobertura opcional de navegador no incluye todos los filtros avanzados y caminos de teclado.
 
+Si el historial no puede reconstruirse y no existe una copia íntegra, sigue el [procedimiento para preservar el registro y abrir una nueva línea temporal desde un recuento físico](docs/recuperacion-registro-corrupto.md). No edites ni borres eventos manualmente.
+
 ## Documentación relacionada
 
 - [Comparación de CRUD y registro de eventos](docs/comparacion.md)
+- [Recuperación sin copia íntegra](docs/recuperacion-registro-corrupto.md)
 - [Estado del proyecto y pendientes](docs/estado-proyecto.md)

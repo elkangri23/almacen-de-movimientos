@@ -97,7 +97,11 @@ class HttpApiTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM stock_events").fetchone()[0], 1)
 
     def test_csv_import_preview_and_import_are_atomic(self) -> None:
-        csv_content = "codigo,articulo,ubicacion,stock_crud,stock_eventos,stock_minimo\nA-01,Café,A-2,3,7,5\n"
+        template_status, _, template_body = self.request("GET", "/api/items/template.csv")
+        csv_content = (
+            "codigo,articulo,ubicacion,stock_crud,stock_eventos,stock_minimo,motivo_stock_inicial\n"
+            "A-01,Café,A-2,3,7,5,Recuento confirmado INC-2026-001\n"
+        )
         preview_status, _, preview_body = self.request(
             "POST", "/api/items/import.csv/preview", csv_content
         )
@@ -106,6 +110,8 @@ class HttpApiTests(unittest.TestCase):
         inventory_status, _, inventory_body = self.request("GET", "/api/items")
 
         self.assertEqual(preview_status, 200)
+        self.assertEqual(template_status, 200)
+        self.assertIn(b"motivo_stock_inicial", template_body)
         self.assertEqual(json.loads(preview_body)["items_previewed"], 1)
         self.assertEqual(import_status, 201)
         self.assertEqual(json.loads(import_body)["events_created"], 1)
@@ -114,6 +120,19 @@ class HttpApiTests(unittest.TestCase):
         items = json.loads(inventory_body)["items"]
         self.assertEqual(len(items), 1)
         self.assertEqual((items[0]["sku"], items[0]["event_stock"]), ("A-01", 7))
+        with app.connect() as db:
+            event = db.execute("SELECT reason FROM stock_events").fetchone()
+        self.assertEqual(event["reason"], "Recuento confirmado INC-2026-001")
+
+        invalid_reason = (
+            "codigo,articulo,stock_eventos,motivo_stock_inicial\n"
+            f"B-01,Artículo B,1,{'x' * 241}\n"
+        )
+        invalid_status, _, invalid_body = self.request(
+            "POST", "/api/items/import.csv/preview", invalid_reason
+        )
+        self.assertEqual(invalid_status, 400)
+        self.assertIn("motivo_stock_inicial admite hasta 240 caracteres", json.loads(invalid_body)["error"])
 
     def test_rejects_untrusted_host_and_sends_security_headers(self) -> None:
         host_status, _, _ = self.request("GET", "/api/items", headers={"Host": "evil.example"})
