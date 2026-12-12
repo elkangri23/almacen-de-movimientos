@@ -10,18 +10,20 @@ Almacén de movimientos es una aplicación web local de inventario en Python 3.1
 - **Importación y exportación:** plantillas, vistas previas y operaciones CSV atómicas para catálogo, recuentos, ubicaciones, mínimos y stock CRUD; exportaciones filtradas de inventario, historial, diferencias y ubicaciones.
 - **Proyección y auditoría:** reconstrucción de stock desde eventos, comprobación de versiones, saldos y semántica de movimientos, y exportación de incidencias. La reconstrucción se bloquea cuando el propio registro no se puede reproducir con seguridad.
 - **Historial:** filtros por artículo, tipo, dirección, texto y fechas UTC; paginación, detalle de evento, enlaces directos y vistas compartibles, navegación atrás/adelante y con flechas del teclado.
-- **Copias de seguridad:** descarga SQLite con comprobación de integridad; el nombre incluye el prefijo SHA-256 y la respuesta incluye el hash completo en `X-Checksum-SHA256`.
+- **Copias de seguridad:** descarga desde la interfaz y creación por comando o tarea programada con verificación de integridad SQLite y SHA-256; los nombres son únicos y no se sobrescriben.
 - **Restauración de copias:** comando offline con verificación previa (--check), informe JSON opcional, revisión de integridad y esquema, migración en una copia temporal, reconstrucción segura de proyección cuando el registro es válido, confirmación escrita y preservación de la base anterior. Los nombres de resguardo se reservan sin sobrescribir archivos previos. Los historiales incoherentes se bloquean por defecto; un modo explícito permite preservarlos para investigación con doble confirmación.
 - **Experiencia de uso:** filtros persistentes, actualización manual y al regresar a la pestaña tras 30 segundos, atajos de teclado, foco visible y respeto de la preferencia de movimiento reducido.
 - **Seguridad y robustez HTTP:** límites de cuerpo, validación de `Host`, CSP y cabeceras de seguridad, redacción de parámetros de consulta en logs y validación de la configuración de inicio.
 
-## Pendiente
+## Estado de preparación local
 
-- **Pruebas automatizadas:** hay dieciocho pruebas aisladas de API HTTP (incluidos IPv6 y recursos estáticos), importación CSV, migración SQLite, restauración con resguardo e informes de auditoría, concurrencia, idempotencia, versiones, stock negativo y reconstrucción de proyección. Una prueba opcional con Selenium recorre Chrome al crear un artículo, registrar una entrada, abrir/cerrar el detalle y filtrar/restablecer la búsqueda con Escape; faltan filtros avanzados y otros recorridos de teclado.
-- **Despliegue de producción:** el servidor actual usa `ThreadingHTTPServer` y está pensado para el prototipo local. Antes de exponerlo se necesita decidir autenticación/autorización, HTTPS, servidor de despliegue y operación de copias.
-- **Reparación de registros corruptos:** los eventos son inmutables desde la aplicación. Para volver a operar, se recomienda restaurar una copia íntegra anterior. Sin una copia fiable, hay que revisar el informe y obtener un recuento físico confirmado antes de definir una reparación que conserve trazabilidad; no se corrigen ni borran eventos automáticamente.
+- **Uso local:** no quedan bloqueos funcionales conocidos para operar un almacén local. La guía incluye crear copias mientras el servidor funciona, validarlas, restaurarlas y ensayar la recuperación en una base separada.
+- **Cobertura automatizada:** hay dieciocho pruebas aisladas de API HTTP, importación CSV, migraciones, restauración, concurrencia e invariantes. La prueba opcional de navegador cubre alta, entrada, detalle, búsqueda y Escape; otros filtros y caminos de teclado no tienen cobertura de navegador.
+- **Registro corrupto sin copia íntegra:** no existe reparación automática. Hay que preservar la base, revisar el informe de auditoría y acordar un recuento físico y un procedimiento trazable antes de modificar eventos. La aplicación bloquea la reconstrucción insegura y no borra el historial.
 
 ## Fuera del alcance actual
+
+El servidor usa `ThreadingHTTPServer` y se limita por defecto a loopback. Exponerlo en red requiere definir autenticación, HTTPS, servidor de despliegue y operación de copias; no forma parte del uso local actual.
 
 El prototipo modela un único almacén, cantidades enteras y un catálogo pequeño. No incluye autenticación, múltiples almacenes, borrado de artículos, contabilidad ni mensajería distribuida. Incorporar esas capacidades requiere definir sus reglas y alcance antes de implementarlas.
 

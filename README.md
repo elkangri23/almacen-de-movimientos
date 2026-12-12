@@ -22,16 +22,33 @@ El puerto configurado en `INVENTORY_PORT` debe ser un entero entre `1` y `65535`
 
 Usa **Copia de seguridad SQLite** para descargar una copia completa del catálogo y el historial; el servidor comprueba su integridad antes de enviarla. El nombre del archivo incluye los primeros 12 caracteres de su SHA-256 y la respuesta incluye el valor completo en `X-Checksum-SHA256`. En PowerShell, comprueba el archivo con `Get-FileHash .\almacen-copia-*.sqlite -Algorithm SHA256`; los primeros 12 caracteres de `Hash` deben coincidir con el sufijo del nombre. Para restaurarla, detén el servidor y usa el comando fuera de línea documentado a continuación. Primero valida la copia con `--check`; la restauración exige escribir `RESTAURAR`, preserva la base actual en un archivo con marca de tiempo y luego sustituye la base configurada. Si ya existe un resguardo con ese nombre, conserva ambos y añade un número al nuevo archivo.
 
+También puedes crear copias mientras la aplicación está abierta, desde una tarea programada o desde la consola. El comando usa la API de backup de SQLite, valida la integridad y SHA-256 y no sobrescribe archivos existentes. Programa esta orden con el Programador de tareas de Windows o el planificador del sistema que uses; guarda la carpeta en otro disco o ubicación protegida.
+
 ```powershell
-python restore_backup.py --check "C:\copias\almacen-copia-20261212-120000-abcdef012345.sqlite"
-python restore_backup.py --check "C:\copias\almacen-copia-20261212-120000-abcdef012345.sqlite" --report "C:\copias\informe-auditoria.json"
-python restore_backup.py "C:\copias\almacen-copia-20261212-120000-abcdef012345.sqlite"
-python restore_backup.py --allow-inconsistent "C:\copias\almacen-copia-20261212-120000-abcdef012345.sqlite"
+python backup_database.py --output-dir "C:\copias\almacen"
+```
+
+```powershell
+python restore_backup.py --check "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite"
+python restore_backup.py --check "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite" --report "C:\copias\informe-auditoria.json"
+python restore_backup.py "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite"
+python restore_backup.py --allow-inconsistent "C:\copias\almacen\almacen-copia-20261212-120000-abcdef012345.sqlite"
 ```
 
 `--check` no modifica la base actual; valida integridad y esquema, migra una copia temporal y muestra el número de artículos, movimientos e incidencias de auditoría. Con `--report`, guarda atómicamente un informe JSON con el hash y los detalles por artículo; se niega a sobrescribir un archivo existente. La restauración requiere el servidor detenido; si la auditoría encuentra incidencias, las informa y conserva los eventos para revisarlos tras iniciar la aplicación.
 
 Si solo está desfasada la proyección y el historial se puede reproducir, la herramienta la reconstruye en el archivo temporal sin cambiar los movimientos. Si los propios eventos son incoherentes, `--check` termina con error y la restauración normal se bloquea. Para conservar una copia así con fines de investigación, se puede usar `--allow-inconsistent`; requiere escribir `RESTAURAR` y después `RESTAURAR HISTORIAL INCOHERENTE`. No operes con los artículos afectados hasta resolver la auditoría. Si hay una copia anterior íntegra, restáurala sin esta opción.
+
+Antes de depender del procedimiento, puedes ensayar una restauración en una base separada. Primero crea una copia; luego apunta `INVENTORY_DB` a un archivo temporal y ejecuta la restauración y su verificación. Esto no sustituye la base normal configurada en el equipo:
+
+```powershell
+$env:INVENTORY_DB = "$env:TEMP\almacen-restauracion-prueba.db"
+python restore_backup.py "C:\copias\almacen\almacen-copia-<fecha>-<sha256>.sqlite"
+$env:INVENTORY_DB = "$env:TEMP\almacen-restauracion-verificador.db"
+python restore_backup.py --check "$env:TEMP\almacen-restauracion-prueba.db"
+```
+
+El segundo comando comprueba la base restaurada, incluida su auditoría. Mantén el archivo de ensayo hasta confirmar la auditoría; después puedes retirarlo manualmente.
 
 El servidor aplica una CSP que limita scripts, estilos, fuentes y conexiones al mismo origen y bloquea iframes y workers; también envía cabeceras que impiden que otros sitios incrusten la aplicación y desactivan permisos de cámara, micrófono y geolocalización.
 
@@ -196,6 +213,7 @@ En la comparación de existencias, `diferencia_crud_menos_eventos` es `stock_cru
 ## Estructura
 
 - `app.py`: servidor HTTP, API, reglas de dominio y persistencia SQLite.
+- `backup_database.py` y `restore_backup.py`: creación, validación y recuperación local de copias SQLite.
 - `static/`: interfaz web sin compilación ni dependencias JavaScript.
 - `data/`: base local creada al arrancar (ignorada por Git).
 
