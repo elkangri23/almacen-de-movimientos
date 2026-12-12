@@ -10,6 +10,7 @@ import ipaddress
 import os
 import re
 import sqlite3
+import socket
 import tempfile
 import unicodedata
 import uuid
@@ -55,12 +56,50 @@ def is_loopback_host(value: str) -> bool:
         return False
 
 
+def ip_address(value: str):
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def is_ipv6_host(value: str) -> bool:
+    return isinstance(ip_address(value), ipaddress.IPv6Address)
+
+
+def normalize_host(value: str) -> str:
+    address = ip_address(value)
+    return address.compressed.casefold() if address is not None else value.casefold()
+
+
+def is_unspecified_host(value: str) -> bool:
+    address = ip_address(value)
+    return address is not None and address.is_unspecified
+
+
+class IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self) -> None:
+        if len(self.server_address) == 2:
+            self.server_address = (*self.server_address, 0, 0)
+        super().server_bind()
+
+
+def create_http_server(host: str, port: int, handler):
+    server_class = IPv6ThreadingHTTPServer if is_ipv6_host(host) else ThreadingHTTPServer
+    return server_class((host, port), handler)
+
+
 DB_PATH = configured_database_path(os.environ.get("INVENTORY_DB"))
 PORT = configured_port(os.environ.get("INVENTORY_PORT", "8000"))
 if not HOST.strip():
     raise SystemExit("INVENTORY_HOST no puede estar vacío.")
-if ":" in HOST:
-    raise SystemExit("INVENTORY_HOST debe ser un nombre o una dirección IPv4; IPv6 no está soportado.")
+configured_address = ip_address(HOST)
+if ":" in HOST and not isinstance(configured_address, ipaddress.IPv6Address):
+    raise SystemExit("INVENTORY_HOST debe ser un nombre o una dirección IP válida.")
+if isinstance(configured_address, ipaddress.IPv6Address) and configured_address.scope_id is not None:
+    raise SystemExit("INVENTORY_HOST no admite identificadores de zona IPv6.")
 MAX_SAFE_INTEGER = (1 << 53) - 1
 EVENTS_WITH_BALANCES_SQL = """
     SELECT source.*,
@@ -1536,12 +1575,12 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self.send_error(400, "El encabezado Host no es válido")
             return False
-        if HOST == "0.0.0.0":
+        if is_unspecified_host(HOST):
             return True
-        allowed_hosts = {HOST.casefold()}
+        allowed_hosts = {normalize_host(HOST)}
         if is_loopback_host(HOST):
-            allowed_hosts.update({"localhost", "127.0.0.1"})
-        if request_host.casefold() not in allowed_hosts:
+            allowed_hosts.update({"localhost", "127.0.0.1", "::1"})
+        if normalize_host(request_host) not in allowed_hosts:
             self.send_error(400, "El encabezado Host no coincide con el servidor")
             return False
         return True
@@ -1661,16 +1700,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_attachment(payload, filename, "application/vnd.sqlite3", checksum)
             return
-        if path == "/" or path in {"/app.js", "/styles.css", "/inventory.css", "/history.css", "/status.css"}:
+        if path == "/" or path in {"/app.js", "/styles.css", "/inventory.css", "/history.css", "/status.css", "/favicon.svg"}:
             name = "index.html" if path == "/" else path[1:]
             target = ROOT / "static" / name
             if not target.is_file():
                 self.send_error(404)
                 return
             payload = target.read_bytes()
-            content_type = "text/html" if name.endswith(".html") else (
-                "text/javascript" if name.endswith(".js") else "text/css"
-            )
+            content_type = {
+                ".html": "text/html",
+                ".js": "text/javascript",
+                ".css": "text/css",
+                ".svg": "image/svg+xml",
+            }[Path(name).suffix]
             self.send_response(200)
             self.send_header("Content-Type", f"{content_type}; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
@@ -2818,9 +2860,10 @@ if __name__ == "__main__":
         raise SystemExit(f"No se pudo preparar la base SQLite {DB_PATH}: {error}") from error
     if not is_loopback_host(HOST):
         print("Aviso: INVENTORY_HOST no es una dirección de loopback reconocida y la aplicación no incluye autenticación.")
+    display_host = f"[{HOST}]" if is_ipv6_host(HOST) else HOST
     try:
-        with ThreadingHTTPServer((HOST, PORT), Handler) as server:
-            print(f"Almacén disponible en http://{HOST}:{PORT} (SQLite: {DB_PATH})")
+        with create_http_server(HOST, PORT, Handler) as server:
+            print(f"Almacén disponible en http://{display_host}:{PORT} (SQLite: {DB_PATH})")
             server.serve_forever()
     except KeyboardInterrupt:
         print("\nServidor detenido")

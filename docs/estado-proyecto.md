@@ -11,16 +11,15 @@ Almacén de movimientos es una aplicación web local de inventario en Python 3.1
 - **Proyección y auditoría:** reconstrucción de stock desde eventos, comprobación de versiones, saldos y semántica de movimientos, y exportación de incidencias. La reconstrucción se bloquea cuando el propio registro no se puede reproducir con seguridad.
 - **Historial:** filtros por artículo, tipo, dirección, texto y fechas UTC; paginación, detalle de evento, enlaces directos y vistas compartibles, navegación atrás/adelante y con flechas del teclado.
 - **Copias de seguridad:** descarga SQLite con comprobación de integridad; el nombre incluye el prefijo SHA-256 y la respuesta incluye el hash completo en `X-Checksum-SHA256`.
+- **Restauración de copias:** comando offline con verificación previa (--check), informe JSON opcional, revisión de integridad y esquema, migración en una copia temporal, reconstrucción segura de proyección cuando el registro es válido, confirmación escrita y preservación de la base anterior. Los nombres de resguardo se reservan sin sobrescribir archivos previos. Los historiales incoherentes se bloquean por defecto; un modo explícito permite preservarlos para investigación con doble confirmación.
 - **Experiencia de uso:** filtros persistentes, actualización manual y al regresar a la pestaña tras 30 segundos, atajos de teclado, foco visible y respeto de la preferencia de movimiento reducido.
 - **Seguridad y robustez HTTP:** límites de cuerpo, validación de `Host`, CSP y cabeceras de seguridad, redacción de parámetros de consulta en logs y validación de la configuración de inicio.
 
 ## Pendiente
 
-- **Pruebas automatizadas:** el repositorio todavía no tiene una suite de regresión. Hace falta cubrir reglas de dominio, API, migraciones SQLite, importaciones, idempotencia, concurrencia y navegación de la interfaz con una base aislada de pruebas.
-- **Restauración de copias:** la descarga está verificada, pero la restauración sigue siendo manual: detener el servidor y sustituir el archivo SQLite configurado. No hay asistente de validación/restauración en la aplicación.
+- **Pruebas automatizadas:** hay dieciocho pruebas aisladas de API HTTP (incluidos IPv6 y recursos estáticos), importación CSV, migración SQLite, restauración con resguardo e informes de auditoría, concurrencia, idempotencia, versiones, stock negativo y reconstrucción de proyección. Una prueba opcional con Selenium recorre Chrome al crear un artículo, registrar una entrada, abrir/cerrar el detalle y filtrar/restablecer la búsqueda con Escape; faltan filtros avanzados y otros recorridos de teclado.
 - **Despliegue de producción:** el servidor actual usa `ThreadingHTTPServer` y está pensado para el prototipo local. Antes de exponerlo se necesita decidir autenticación/autorización, HTTPS, servidor de despliegue y operación de copias.
-- **Soporte IPv6:** `INVENTORY_HOST` acepta nombres de host e IPv4; direcciones IPv6 se rechazan al iniciar.
-- **Reparación de registros corruptos:** los eventos son inmutables desde la aplicación. Si la auditoría encuentra eventos incoherentes, la reparación requiere intervención manual y no se resuelve reconstruyendo la proyección.
+- **Reparación de registros corruptos:** los eventos son inmutables desde la aplicación. Para volver a operar, se recomienda restaurar una copia íntegra anterior. Sin una copia fiable, hay que revisar el informe y obtener un recuento físico confirmado antes de definir una reparación que conserve trazabilidad; no se corrigen ni borran eventos automáticamente.
 
 ## Fuera del alcance actual
 

@@ -1061,13 +1061,13 @@ function renderItems() {
     const stockTitle = `${stockThreshold} · ${lastMovement}`;
     const locationCell = archived
       ? escapeHtml(item.location || "Sin ubicación")
-      : `<div class="crud-control"><input data-item-location="${item.id}" type="text" maxlength="80" value="${escapeHtml(item.location || "")}" aria-label="Ubicación de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape" placeholder="Sin ubicación"></div>`;
+      : `<div class="crud-control"><input id="item-location-${item.id}" data-item-location="${item.id}" type="text" maxlength="80" value="${escapeHtml(item.location || "")}" aria-label="Ubicación de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape" placeholder="Sin ubicación"></div>`;
     const crudCell = archived
       ? formatInteger(item.crud_stock)
-      : `<div class="crud-control"><input data-crud-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.crud_stock}" aria-label="Stock CRUD de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape"></div>`;
+      : `<div class="crud-control"><input id="item-crud-stock-${item.id}" data-crud-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.crud_stock}" aria-label="Stock CRUD de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape"></div>`;
     const minimumCell = archived
       ? formatInteger(item.minimum_stock)
-      : `<div class="crud-control"><input data-minimum-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.minimum_stock}" aria-label="Stock mínimo de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape"></div>`;
+      : `<div class="crud-control"><input id="item-minimum-stock-${item.id}" data-minimum-stock="${item.id}" type="number" min="0" max="9007199254740991" step="1" value="${item.minimum_stock}" aria-label="Stock mínimo de ${escapeHtml(item.name)}" aria-keyshortcuts="Escape"></div>`;
     const stockDescriptionId = `stock-description-${item.id}`;
     const historyAction = `<button class="history-action" data-history-item="${item.id}" type="button" aria-label="Ver historial de ${escapeHtml(item.name)}">Historial</button>`;
     const actions = archived

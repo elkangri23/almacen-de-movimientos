@@ -18,11 +18,37 @@ $env:INVENTORY_DB = "C:\datos\almacen.db"
 python app.py
 ```
 
-El puerto configurado en `INVENTORY_PORT` debe ser un entero entre `1` y `65535`; el servidor valida esta opción al arrancar. `INVENTORY_DB` debe indicar una ruta de archivo SQLite; los valores vacíos y las rutas a directorios existentes se rechazan al iniciar. `INVENTORY_HOST` admite nombres de host y direcciones IPv4; IPv6 no está soportado. El servidor se enlaza por defecto a `127.0.0.1` y valida `Host` con la dirección configurada; en loopback también acepta `localhost` y `127.0.0.1`. `0.0.0.0` acepta nombres arbitrarios y avisa que no hay autenticación configurada.
+El puerto configurado en `INVENTORY_PORT` debe ser un entero entre `1` y `65535`; el servidor valida esta opción al arrancar. `INVENTORY_DB` debe indicar una ruta de archivo SQLite; los valores vacíos y las rutas a directorios existentes se rechazan al iniciar. `INVENTORY_HOST` admite nombres de host y direcciones IPv4 o IPv6; usa `::1` para enlazar al loopback IPv6. El servidor se enlaza por defecto a `127.0.0.1` y valida `Host` con la dirección configurada; en loopback también acepta `localhost`, `127.0.0.1` y `::1`. `0.0.0.0` y `::` aceptan nombres arbitrarios y avisan que no hay autenticación configurada.
 
-Usa **Copia de seguridad SQLite** para descargar una copia completa del catálogo y el historial; el servidor comprueba su integridad antes de enviarla. El nombre del archivo incluye los primeros 12 caracteres de su SHA-256 y la respuesta incluye el valor completo en `X-Checksum-SHA256`. En PowerShell, comprueba el archivo con `Get-FileHash .\almacen-copia-*.sqlite -Algorithm SHA256`; los primeros 12 caracteres de `Hash` deben coincidir con el sufijo del nombre. Para restaurarla, detén el servidor y sustituye el archivo configurado en `INVENTORY_DB` (por defecto `data/inventory.db`) por la copia.
+Usa **Copia de seguridad SQLite** para descargar una copia completa del catálogo y el historial; el servidor comprueba su integridad antes de enviarla. El nombre del archivo incluye los primeros 12 caracteres de su SHA-256 y la respuesta incluye el valor completo en `X-Checksum-SHA256`. En PowerShell, comprueba el archivo con `Get-FileHash .\almacen-copia-*.sqlite -Algorithm SHA256`; los primeros 12 caracteres de `Hash` deben coincidir con el sufijo del nombre. Para restaurarla, detén el servidor y usa el comando fuera de línea documentado a continuación. Primero valida la copia con `--check`; la restauración exige escribir `RESTAURAR`, preserva la base actual en un archivo con marca de tiempo y luego sustituye la base configurada. Si ya existe un resguardo con ese nombre, conserva ambos y añade un número al nuevo archivo.
+
+```powershell
+python restore_backup.py --check "C:\copias\almacen-copia-20261212-120000-abcdef012345.sqlite"
+python restore_backup.py --check "C:\copias\almacen-copia-20261212-120000-abcdef012345.sqlite" --report "C:\copias\informe-auditoria.json"
+python restore_backup.py "C:\copias\almacen-copia-20261212-120000-abcdef012345.sqlite"
+python restore_backup.py --allow-inconsistent "C:\copias\almacen-copia-20261212-120000-abcdef012345.sqlite"
+```
+
+`--check` no modifica la base actual; valida integridad y esquema, migra una copia temporal y muestra el número de artículos, movimientos e incidencias de auditoría. Con `--report`, guarda atómicamente un informe JSON con el hash y los detalles por artículo; se niega a sobrescribir un archivo existente. La restauración requiere el servidor detenido; si la auditoría encuentra incidencias, las informa y conserva los eventos para revisarlos tras iniciar la aplicación.
+
+Si solo está desfasada la proyección y el historial se puede reproducir, la herramienta la reconstruye en el archivo temporal sin cambiar los movimientos. Si los propios eventos son incoherentes, `--check` termina con error y la restauración normal se bloquea. Para conservar una copia así con fines de investigación, se puede usar `--allow-inconsistent`; requiere escribir `RESTAURAR` y después `RESTAURAR HISTORIAL INCOHERENTE`. No operes con los artículos afectados hasta resolver la auditoría. Si hay una copia anterior íntegra, restáurala sin esta opción.
 
 El servidor aplica una CSP que limita scripts, estilos, fuentes y conexiones al mismo origen y bloquea iframes y workers; también envía cabeceras que impiden que otros sitios incrusten la aplicación y desactivan permisos de cámara, micrófono y geolocalización.
+
+## Verificar cambios
+
+Ejecuta la suite con la biblioteca estándar de Python; sus bases se crean en directorios temporales y no modifican el almacén local:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Para probar el flujo completo en Chrome (alta de artículo, entrada y detalle del historial), instala la dependencia de desarrollo y ejecuta la suite opcional. Requiere Google Chrome y un ChromeDriver compatible disponible en `PATH`; puedes indicar otra ruta con `SELENIUM_CHROMEDRIVER`. No añade dependencias al servidor:
+
+```powershell
+python -m pip install -r requirements-browser.txt
+python -m unittest discover -s browser_tests -v
+```
 
 ## Usar la demo
 
