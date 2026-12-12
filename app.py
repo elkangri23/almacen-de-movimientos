@@ -1210,11 +1210,13 @@ def rebuild_projection(db: sqlite3.Connection, item_id: int | None = None) -> di
         for item in items:
             current = 0
             version = 0
+            expected_version = 0
             events = db.execute(
                 "SELECT event_type, quantity, version, target_stock FROM stock_events WHERE item_id = ? ORDER BY id",
                 (item["id"],),
             ).fetchall()
             for event in events:
+                expected_version += 1
                 if event["event_type"] not in {"RECEIPT", "CONSUMPTION", "ADJUSTMENT"}:
                     raise DomainError(f"El historial del artículo {item['id']} contiene un tipo de movimiento no válido", 409)
                 if not isinstance(event["quantity"], int) or not 0 < abs(event["quantity"]) <= MAX_SAFE_INTEGER:
@@ -1223,6 +1225,8 @@ def rebuild_projection(db: sqlite3.Connection, item_id: int | None = None) -> di
                     raise DomainError(f"El historial del artículo {item['id']} contiene una cantidad no positiva", 409)
                 if not isinstance(event["version"], int) or not 1 <= event["version"] <= MAX_SAFE_INTEGER:
                     raise DomainError(f"El historial del artículo {item['id']} contiene una versión no válida", 409)
+                if event["version"] != expected_version:
+                    raise DomainError(f"El historial del artículo {item['id']} tiene versiones fuera de secuencia", 409)
                 if event["event_type"] == "RECEIPT":
                     current += event["quantity"]
                 elif event["event_type"] == "CONSUMPTION":
@@ -1237,7 +1241,7 @@ def rebuild_projection(db: sqlite3.Connection, item_id: int | None = None) -> di
                     target = event["target_stock"]
                     if not isinstance(target, int) or not 0 <= target <= MAX_SAFE_INTEGER or target != current:
                         raise DomainError(f"El ajuste del artículo {item['id']} no coincide con su stock objetivo", 409)
-                version = max(version, event["version"])
+                version = event["version"]
             db.execute(
                 """INSERT INTO stock_projection(item_id, quantity, version, updated_at) VALUES (?, ?, ?, ?)
                    ON CONFLICT(item_id) DO UPDATE SET quantity=excluded.quantity,
@@ -1452,6 +1456,7 @@ def audit_projection(db: sqlite3.Connection) -> dict:
             not negative_balance_items
             and not invalid_event_semantics
             and not invalid_version_values
+            and not out_of_order_items
             and any(item["projection_mismatch"] for item in mismatches)
         ),
         "mismatches": mismatches,
@@ -1497,12 +1502,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def content_length(self) -> int:
+        if self.headers.get("Transfer-Encoding") is not None:
+            raise DomainError("El servidor no admite cuerpos con Transfer-Encoding")
+        length_headers = self.headers.get_all("Content-Length", [])
+        if len(length_headers) > 1:
+            raise DomainError("El encabezado Content-Length no puede repetirse")
+        raw_length = (length_headers[0] if length_headers else "0").strip()
+        if not re.fullmatch(r"[0-9]+", raw_length):
+            raise DomainError("El encabezado Content-Length no es válido")
+        if len(raw_length) > 20:
+            raise DomainError("La solicitud es demasiado grande", 413)
+        return int(raw_length)
+
     def body_json(self) -> dict:
+        length = self.content_length()
+        if length > 64_000:
+            raise DomainError("La solicitud es demasiado grande", 413)
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length > 64_000:
-                raise DomainError("La solicitud es demasiado grande", 413)
-            value = json.loads(self.rfile.read(length) or b"{}")
+            payload = self.rfile.read(length)
+            if len(payload) != length:
+                raise DomainError("El cuerpo JSON está incompleto")
+            value = json.loads(payload or b"{}")
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise DomainError("El cuerpo debe contener JSON válido")
         if not isinstance(value, dict):
@@ -1510,14 +1531,17 @@ class Handler(BaseHTTPRequestHandler):
         return value
 
     def body_csv(self, max_bytes: int = 1_000_000) -> str:
+        length = self.content_length()
+        if length < 1:
+            raise DomainError("El archivo CSV está vacío")
+        if length > max_bytes:
+            raise DomainError(f"El CSV no puede superar {max_bytes // 1_000_000} MB", 413)
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length < 1:
-                raise DomainError("El archivo CSV está vacío")
-            if length > max_bytes:
-                raise DomainError(f"El CSV no puede superar {max_bytes // 1_000_000} MB", 413)
-            return self.rfile.read(length).decode("utf-8-sig")
-        except (ValueError, UnicodeDecodeError):
+            payload = self.rfile.read(length)
+            if len(payload) != length:
+                raise DomainError("El archivo CSV está incompleto")
+            return payload.decode("utf-8-sig")
+        except UnicodeDecodeError:
             raise DomainError("El archivo debe ser CSV codificado en UTF-8")
 
     def do_GET(self) -> None:
@@ -2357,6 +2381,16 @@ class Handler(BaseHTTPRequestHandler):
                     event = dict(row)
                     delta = event["quantity"] if event["event_type"] != "CONSUMPTION" else -event["quantity"]
                     event["stock_before"] = event["stock_after"] - delta
+                    newer_event = db.execute(
+                        "SELECT event_id FROM stock_events WHERE item_id=? AND id>? ORDER BY id ASC LIMIT 1",
+                        (event["item_id"], event["id"]),
+                    ).fetchone()
+                    older_event = db.execute(
+                        "SELECT event_id FROM stock_events WHERE item_id=? AND id<? ORDER BY id DESC LIMIT 1",
+                        (event["item_id"], event["id"]),
+                    ).fetchone()
+                    event["newer_event_id"] = newer_event["event_id"] if newer_event else None
+                    event["older_event_id"] = older_event["event_id"] if older_event else None
                     self.send_json(200, {"event": event})
                 elif path == "/api/events":
                     params = parse_qs(urlparse(self.path).query)
@@ -2604,7 +2638,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise DomainError("archived debe ser true o false")
                 value = now() if archived else None
                 column = "archived_at"
-                expected_key = None
+                expected_key = "expected_archived"
             elif location_match:
                 location = data.get("location")
                 if not isinstance(location, str) or len(location.strip()) > 80:
@@ -2637,13 +2671,21 @@ class Handler(BaseHTTPRequestHandler):
                     expected_value = data[expected_key]
                     current_value = item[column]
                     valid_expected = (
+                        isinstance(expected_value, bool) if archive_match else
                         isinstance(expected_value, str) if location_match else
                         isinstance(expected_value, int) and not isinstance(expected_value, bool)
                     )
                     if not valid_expected:
                         raise DomainError(f"{expected_key} no es válido")
+                    if archive_match:
+                        current_value = current_value is not None
                     if expected_value != current_value:
-                        raise DomainError("El dato cambió en otra sesión. Se actualizó el catálogo; revisa el valor antes de volver a guardar.", 409)
+                        message = (
+                            "El estado de archivo cambió en otra sesión. Actualiza el catálogo antes de volver a intentarlo."
+                            if archive_match else
+                            "El dato cambió en otra sesión. Se actualizó el catálogo; revisa el valor antes de volver a guardar."
+                        )
+                        raise DomainError(message, 409)
                 db.execute(f"UPDATE items SET {column}=? WHERE id=?", (value, item_id))
                 db.commit()
                 self.send_json(200, {"item": get_item(db, item_id)})

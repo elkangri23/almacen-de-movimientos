@@ -1182,6 +1182,70 @@ function eventDetailUrl(eventId) {
   return url.href;
 }
 
+let eventDetailNeighbors = { newer: null, older: null };
+function updateEventDetailNavigation(eventId) {
+  const eventIds = [...historyList.querySelectorAll("[data-event-details]")]
+    .map((button) => button.dataset.eventDetails);
+  const index = eventIds.indexOf(eventId);
+  const newer = $("#event-detail-newer");
+  const older = $("#event-detail-older");
+  if (index < 0) {
+    newer.hidden = !eventDetailNeighbors.newer;
+    older.hidden = !eventDetailNeighbors.older;
+    newer.disabled = !eventDetailNeighbors.newer;
+    older.disabled = !eventDetailNeighbors.older;
+    newer.textContent = "↑ Más reciente";
+    older.textContent = "↓ Más antiguo";
+    return;
+  }
+  const canLoadOlderPage = !$("#history-more").hidden;
+  newer.hidden = false;
+  older.hidden = false;
+  newer.disabled = index === 0;
+  const atOldestLoadedEvent = index === eventIds.length - 1;
+  older.disabled = index < 0 || (atOldestLoadedEvent && !canLoadOlderPage);
+  older.textContent = atOldestLoadedEvent && canLoadOlderPage ? "↓ Cargar anteriores" : "↓ Más antiguo";
+}
+
+async function navigateEventDetail(offset) {
+  const eventId = $("#event-detail-id").textContent;
+  const eventIds = [...historyList.querySelectorAll("[data-event-details]")]
+    .map((button) => button.dataset.eventDetails);
+  const index = eventIds.indexOf(eventId);
+  if (index < 0) {
+    const neighborEventId = offset < 0 ? eventDetailNeighbors.newer : eventDetailNeighbors.older;
+    if (neighborEventId) await openEventDetails(neighborEventId, { pushHistory: true });
+    return;
+  }
+  const nextEventId = eventIds[index + offset];
+  if (nextEventId) {
+    await openEventDetails(nextEventId, { pushHistory: true });
+    return;
+  }
+  if (offset !== 1 || $("#history-more").hidden) return;
+  const olderButton = $("#event-detail-older");
+  olderButton.disabled = true;
+  olderButton.setAttribute("aria-busy", "true");
+  try {
+    const loadedCount = await loadHistory({ append: true });
+    if (loadedCount) {
+      const updatedIds = [...historyList.querySelectorAll("[data-event-details]")]
+        .map((button) => button.dataset.eventDetails);
+      const updatedIndex = updatedIds.indexOf(eventId);
+      const olderEventId = updatedIds[updatedIndex + 1];
+      if (olderEventId) await openEventDetails(olderEventId, { pushHistory: true });
+    }
+  } catch (error) {
+    showToast(`No se pudieron cargar movimientos anteriores: ${error.message}`, true);
+  } finally {
+    olderButton.disabled = false;
+    olderButton.removeAttribute("aria-busy");
+    if (!$("#event-detail-content").hidden) {
+      updateEventDetailNavigation($("#event-detail-id").textContent);
+    }
+  }
+}
+
 function renderEvent(event) {
   const meta = eventLabel(event);
   const date = new Date(event.occurred_at).toLocaleString("es-ES", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
@@ -1193,14 +1257,18 @@ function renderEvent(event) {
 }
 
 let eventDetailRequestId = 0;
-let eventDetailLinkHandled = false;
-async function openEventDetails(eventId) {
+async function openEventDetails(eventId, { pushHistory = false, updateUrl = true } = {}) {
   const dialog = $("#event-dialog");
+  const restoreFocusAfterLoad = document.activeElement === $("#event-detail-newer")
+    || document.activeElement === $("#event-detail-older");
   const requestId = ++eventDetailRequestId;
   $("#event-detail-loading").hidden = false;
   $("#event-detail-content").hidden = true;
   $("#event-detail-error").hidden = true;
+  $("#event-detail-newer").hidden = true;
+  $("#event-detail-older").hidden = true;
   if (!dialog.open) dialog.showModal();
+  if (restoreFocusAfterLoad) $("#event-detail-loading").focus({ preventScroll: true });
   try {
     const { event } = await api(`/api/events/${encodeURIComponent(eventId)}`);
     if (requestId !== eventDetailRequestId) return;
@@ -1219,13 +1287,56 @@ async function openEventDetails(eventId) {
     $("#event-detail-id").textContent = event.event_id;
     $("#event-detail-loading").hidden = true;
     $("#event-detail-content").hidden = false;
+    eventDetailNeighbors = { newer: event.newer_event_id, older: event.older_event_id };
+    if (restoreFocusAfterLoad) $("#event-detail-title").focus({ preventScroll: true });
+    if (updateUrl) {
+      const currentUrl = new URL(window.location.href);
+      currentUrl.searchParams.set("event_detail", event.event_id);
+      if (pushHistory) {
+        const currentState = window.history.state && typeof window.history.state === "object"
+          ? window.history.state
+          : {};
+        const continuingEventStack = currentState.eventDetailStack === true
+          && Number.isInteger(currentState.eventDetailDepth)
+          && currentState.eventDetailDepth > 0;
+        const depth = continuingEventStack ? currentState.eventDetailDepth + 1 : 1;
+        window.history.pushState({
+          ...currentState,
+          eventDetailStack: true,
+          eventDetailDepth: depth,
+        }, "", currentUrl);
+      } else {
+        window.history.replaceState(window.history.state, "", currentUrl);
+      }
+    }
+    updateEventDetailNavigation(event.event_id);
   } catch (error) {
     if (requestId !== eventDetailRequestId) return;
     $("#event-detail-loading").hidden = true;
     $("#event-detail-error").textContent = error.message;
     $("#event-detail-error").hidden = false;
+    eventDetailNeighbors = { newer: null, older: null };
+    $("#event-detail-newer").hidden = true;
+    $("#event-detail-older").hidden = true;
+    if (restoreFocusAfterLoad) $("#event-detail-error").focus({ preventScroll: true });
   }
 }
+
+function openEventDetailFromUrl() {
+  const eventId = new URLSearchParams(window.location.search).get("event_detail");
+  if (eventId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(eventId)) {
+    void openEventDetails(eventId);
+  }
+}
+
+window.addEventListener("popstate", () => {
+  const eventId = new URLSearchParams(window.location.search).get("event_detail");
+  if (eventId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(eventId)) {
+    void openEventDetails(eventId, { updateUrl: false });
+  } else if ($("#event-dialog").open) {
+    $("#event-dialog").close();
+  }
+});
 
 async function loadHistory({ append = false } = {}) {
   const itemId = $("#history-filter").value;
@@ -1272,6 +1383,9 @@ async function loadHistory({ append = false } = {}) {
     }
     $("#history-more").hidden = true;
     historyList.removeAttribute("aria-busy");
+    if ($("#event-dialog").open && !$("#event-detail-content").hidden) {
+      updateEventDetailNavigation($("#event-detail-id").textContent);
+    }
     return 0;
   }
   const markup = events.map(renderEvent).join("");
@@ -1286,6 +1400,9 @@ async function loadHistory({ append = false } = {}) {
   $("#history-latest").hidden = !append;
   $("#history-more").hidden = !hasMore;
   historyList.removeAttribute("aria-busy");
+  if ($("#event-dialog").open && !$("#event-detail-content").hidden) {
+    updateEventDetailNavigation($("#event-detail-id").textContent);
+  }
   return events.length;
 }
 
@@ -1413,13 +1530,6 @@ async function refreshData(requestId) {
     updateExportLink();
   }
   await loadHistory();
-  if (!eventDetailLinkHandled) {
-    eventDetailLinkHandled = true;
-    const eventId = new URLSearchParams(window.location.search).get("event_detail");
-    if (eventId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(eventId)) {
-      await openEventDetails(eventId);
-    }
-  }
 }
 
 async function submitForm(form, pathFor, bodyFor, successMessage) {
@@ -2335,7 +2445,7 @@ inventoryBody.addEventListener("click", async (event) => {
     try {
       await api(`/api/items/${archiveButton.dataset.toggleArchive}/archive`, {
         method: "PATCH",
-        body: JSON.stringify({ archived }),
+        body: JSON.stringify({ archived, expected_archived: !archived }),
       });
       if (!archived) prepareActiveCatalogView();
       await refresh();
@@ -2469,6 +2579,14 @@ document.addEventListener("keydown", (event) => {
   const target = event.target;
   if (target.isContentEditable || target.matches("input, textarea, select") || document.querySelector("dialog[open]")) return;
   event.preventDefault();
+  const historySection = $("#history-heading-title").closest(".history-heading");
+  const historyRect = historySection.getBoundingClientRect();
+  const historyIsVisible = historyRect.top < window.innerHeight && historyRect.bottom > 0;
+  if (historyIsVisible) {
+    $("#history-search").focus({ preventScroll: true });
+    scrollToElement(historySection);
+    return;
+  }
   $("#inventory-search").focus({ preventScroll: true });
   scrollToElement(document.querySelector(".workspace"));
 });
@@ -2556,7 +2674,7 @@ historyList.addEventListener("click", (event) => {
   }
   const detailsButton = event.target.closest("[data-event-details]");
   if (detailsButton) {
-    openEventDetails(detailsButton.dataset.eventDetails);
+    void openEventDetails(detailsButton.dataset.eventDetails, { pushHistory: true });
     return;
   }
   const copyButton = event.target.closest("[data-copy-event-id]");
@@ -2651,7 +2769,7 @@ $("#rebuild-button").addEventListener("click", async () => {
 });
 $("#projection-repair").addEventListener("click", () => $("#rebuild-button").click());
 $("#projection-problem-event").addEventListener("click", (event) => {
-  openEventDetails(event.currentTarget.dataset.eventDetails);
+  void openEventDetails(event.currentTarget.dataset.eventDetails, { pushHistory: true });
 });
 
 $("#refresh-data-button").addEventListener("click", async (event) => {
@@ -2726,6 +2844,19 @@ $("#cancel-item").addEventListener("click", requestItemDialogClose);
 document.querySelectorAll("[data-close-event-dialog]").forEach((button) => {
   button.addEventListener("click", () => $("#event-dialog").close());
 });
+$("#event-dialog").addEventListener("close", () => {
+  eventDetailRequestId += 1;
+  const state = window.history.state;
+  if (state?.eventDetailStack === true && Number.isInteger(state.eventDetailDepth) && state.eventDetailDepth > 0) {
+    window.history.go(-state.eventDetailDepth);
+    return;
+  }
+  const currentUrl = new URL(window.location.href);
+  if (currentUrl.searchParams.has("event_detail")) {
+    currentUrl.searchParams.delete("event_detail");
+    window.history.replaceState(window.history.state, "", currentUrl);
+  }
+});
 $("#copy-event-detail-id").addEventListener("click", async () => {
   const eventId = $("#event-detail-id").textContent;
   if (!eventId) return;
@@ -2738,7 +2869,20 @@ $("#copy-event-detail-link").addEventListener("click", async () => {
   const copied = await copyToClipboard(eventDetailUrl(eventId));
   showToast(copied ? "Enlace directo al movimiento copiado" : "No se pudo copiar el enlace", !copied);
 });
+$("#event-detail-newer").addEventListener("click", () => { void navigateEventDetail(-1); });
+$("#event-detail-older").addEventListener("click", () => { void navigateEventDetail(1); });
+$("#event-dialog").addEventListener("keydown", (event) => {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.key === "ArrowLeft" && !$("#event-detail-newer").hidden && !$("#event-detail-newer").disabled) {
+    event.preventDefault();
+    void navigateEventDetail(-1);
+  } else if (event.key === "ArrowRight" && !$("#event-detail-older").hidden && !$("#event-detail-older").disabled) {
+    event.preventDefault();
+    void navigateEventDetail(1);
+  }
+});
 restoreInventoryView();
 restoreSharedInventoryView();
+openEventDetailFromUrl();
 updateCharacterCounts();
 refresh().catch((error) => { inventoryBody.innerHTML = `<tr><td colspan="9" class="empty">${escapeHtml(error.message)}</td></tr>`; });

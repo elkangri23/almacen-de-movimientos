@@ -4,3 +4,4 @@ dialog#event-dialog{max-width:min(620px,calc(100% - 32px))}
 .history-pagination{gap:9px}
 #history-heading-title:focus-visible{outline:2px solid #9bb39b;outline-offset:4px;border-radius:2px}
 .event-detail-full-id #copy-event-detail-id{margin-top:8px}
+#event-dialog .dialog-actions{flex-wrap:wrap}
