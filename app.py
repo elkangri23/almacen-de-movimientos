@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import csv
+import hashlib
 import io
+import ipaddress
 import os
 import re
 import sqlite3
@@ -18,9 +20,47 @@ from urllib.parse import parse_qs, urlparse
 
 
 ROOT = Path(__file__).resolve().parent
-DB_PATH = Path(os.environ.get("INVENTORY_DB", ROOT / "data" / "inventory.db"))
-HOST = os.environ.get("INVENTORY_HOST", "127.0.0.1")
-PORT = int(os.environ.get("INVENTORY_PORT", "8000"))
+HOST = os.environ.get("INVENTORY_HOST", "127.0.0.1").strip()
+
+
+def configured_database_path(value: str | None) -> Path:
+    if value is None:
+        return ROOT / "data" / "inventory.db"
+    if not value.strip():
+        raise SystemExit("INVENTORY_DB debe indicar una ruta de archivo SQLite y no puede estar vacía.")
+    path = Path(value).expanduser()
+    if path.exists() and path.is_dir():
+        raise SystemExit("INVENTORY_DB debe indicar la ruta a un archivo, no a un directorio.")
+    if path.parent.exists() and not path.parent.is_dir():
+        raise SystemExit("El directorio padre de INVENTORY_DB no es un directorio válido.")
+    return path
+
+
+def configured_port(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError as error:
+        raise SystemExit("INVENTORY_PORT debe ser un entero entre 1 y 65535.") from error
+    if not 1 <= port <= 65535:
+        raise SystemExit("INVENTORY_PORT debe ser un entero entre 1 y 65535.")
+    return port
+
+
+def is_loopback_host(value: str) -> bool:
+    if value.casefold() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+DB_PATH = configured_database_path(os.environ.get("INVENTORY_DB"))
+PORT = configured_port(os.environ.get("INVENTORY_PORT", "8000"))
+if not HOST.strip():
+    raise SystemExit("INVENTORY_HOST no puede estar vacío.")
+if ":" in HOST:
+    raise SystemExit("INVENTORY_HOST debe ser un nombre o una dirección IPv4; IPv6 no está soportado.")
 MAX_SAFE_INTEGER = (1 << 53) - 1
 EVENTS_WITH_BALANCES_SQL = """
     SELECT source.*,
@@ -118,7 +158,7 @@ def utc_file_timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%fZ")
 
 
-def create_database_backup() -> tuple[bytes, str]:
+def create_database_backup() -> tuple[bytes, str, str]:
     source = connect()
     try:
         with tempfile.TemporaryDirectory(prefix="almacen-backup-") as temporary_directory:
@@ -134,8 +174,9 @@ def create_database_backup() -> tuple[bytes, str]:
             payload = backup_path.read_bytes()
     finally:
         source.close()
-    filename = f"almacen-copia-{utc_file_timestamp()}.sqlite"
-    return payload, filename
+    checksum = hashlib.sha256(payload).hexdigest()
+    filename = f"almacen-copia-{utc_file_timestamp()}-{checksum[:12]}.sqlite"
+    return payload, filename, checksum
 
 
 def csv_snapshot_filename(stem: str) -> str:
@@ -1466,8 +1507,70 @@ def audit_projection(db: sqlite3.Connection) -> dict:
 class Handler(BaseHTTPRequestHandler):
     server_version = "AlmacenMovimientos/1.0"
 
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        host_header = self.headers.get("Host")
+        if host_header is None:
+            if self.request_version == "HTTP/1.1":
+                self.send_error(400, "Falta el encabezado Host")
+                return False
+            return True
+        try:
+            parsed_host = urlparse(f"//{host_header}")
+            request_host = parsed_host.hostname
+            request_port = parsed_host.port
+        except ValueError:
+            request_host = None
+            request_port = None
+            parsed_host = None
+        if (
+            not request_host
+            or request_port not in {None, PORT}
+            or parsed_host is None
+            or parsed_host.username is not None
+            or parsed_host.password is not None
+            or parsed_host.path
+            or parsed_host.query
+            or parsed_host.fragment
+        ):
+            self.send_error(400, "El encabezado Host no es válido")
+            return False
+        if HOST == "0.0.0.0":
+            return True
+        allowed_hosts = {HOST.casefold()}
+        if is_loopback_host(HOST):
+            allowed_hosts.update({"localhost", "127.0.0.1"})
+        if request_host.casefold() not in allowed_hosts:
+            self.send_error(400, "El encabezado Host no coincide con el servidor")
+            return False
+        return True
+
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; base-uri 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; "
+            "frame-ancestors 'none'; "
+            "form-action 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "font-src 'self'; connect-src 'self'",
+        )
+        super().end_headers()
+
     def log_message(self, fmt: str, *args: object) -> None:
-        print(f"[{self.log_date_time_string()}] {fmt % args}")
+        message = fmt % args
+        request_target = getattr(self, "path", "")
+        if request_target and "?" in request_target:
+            request_path = urlparse(request_target).path or "/"
+            message = message.replace(request_target, request_path)
+        message = "".join(
+            character if unicodedata.category(character) != "Cc" else f"\\u{ord(character):04x}"
+            for character in message
+        )
+        print(f"[{self.log_date_time_string()}] {message}")
 
     def send_json(self, status: int, value: object, headers: dict[str, str] | None = None) -> None:
         payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -1475,7 +1578,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
         for name, header_value in (headers or {}).items():
             self.send_header(name, header_value)
         self.end_headers()
@@ -1488,17 +1590,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(payload)
 
-    def send_attachment(self, payload: bytes, filename: str, content_type: str) -> None:
+    def send_attachment(self, payload: bytes, filename: str, content_type: str, checksum: str) -> None:
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(payload)))
+        self.send_header("X-Checksum-SHA256", checksum)
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -1548,7 +1649,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/backup.sqlite":
             try:
-                payload, filename = create_database_backup()
+                payload, filename, checksum = create_database_backup()
             except sqlite3.OperationalError as error:
                 if is_database_busy(error):
                     send_database_busy(self)
@@ -1558,7 +1659,7 @@ class Handler(BaseHTTPRequestHandler):
             except (sqlite3.Error, OSError):
                 self.send_json(500, {"error": "No se pudo generar una copia de seguridad íntegra"})
                 return
-            self.send_attachment(payload, filename, "application/vnd.sqlite3")
+            self.send_attachment(payload, filename, "application/vnd.sqlite3", checksum)
             return
         if path == "/" or path in {"/app.js", "/styles.css", "/inventory.css", "/history.css", "/status.css"}:
             name = "index.html" if path == "/" else path[1:]
@@ -1574,7 +1675,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", f"{content_type}; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(payload)
             return
@@ -2712,9 +2812,17 @@ def parse_positive_id(value: object) -> int:
 
 
 if __name__ == "__main__":
-    initialize()
-    print(f"Almacén disponible en http://{HOST}:{PORT} (SQLite: {DB_PATH})")
     try:
-        ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+        initialize()
+    except (OSError, sqlite3.Error) as error:
+        raise SystemExit(f"No se pudo preparar la base SQLite {DB_PATH}: {error}") from error
+    if not is_loopback_host(HOST):
+        print("Aviso: INVENTORY_HOST no es una dirección de loopback reconocida y la aplicación no incluye autenticación.")
+    try:
+        with ThreadingHTTPServer((HOST, PORT), Handler) as server:
+            print(f"Almacén disponible en http://{HOST}:{PORT} (SQLite: {DB_PATH})")
+            server.serve_forever()
     except KeyboardInterrupt:
         print("\nServidor detenido")
+    except OSError as error:
+        raise SystemExit(f"No se pudo iniciar el servidor en {HOST}:{PORT}: {error}") from error

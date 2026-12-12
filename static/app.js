@@ -19,6 +19,8 @@ let pendingInlineConflict = null;
 let manualRefreshActive = false;
 let dataRefreshRequestId = 0;
 let pendingDataRefreshes = 0;
+let lastSuccessfulDataRefreshAt = 0;
+const DATA_REFRESH_VISIBILITY_INTERVAL_MS = 30_000;
 const inventoryViewKey = "almacen.inventoryView";
 const historyViewKey = "almacen.historyView";
 let historyViewRestored = false;
@@ -545,7 +547,7 @@ async function copyToClipboard(value) {
   field.value = value;
   field.readOnly = true;
   field.setAttribute("aria-hidden", "true");
-  field.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+  field.className = "clipboard-copy-buffer";
   document.body.append(field);
   let copied = false;
   try {
@@ -658,7 +660,33 @@ function updateCorrectionPreview() {
   }
 }
 
+const inventorySortHeaders = {
+  name: ["inventory-sort-item", "ascending"],
+  sku: ["inventory-sort-sku", "ascending"],
+  location: ["inventory-sort-location", "ascending"],
+  "low-stock": ["inventory-sort-events", "other"],
+  "stock-asc": ["inventory-sort-events", "ascending"],
+  "stock-desc": ["inventory-sort-events", "descending"],
+  "crud-asc": ["inventory-sort-crud", "ascending"],
+  "crud-desc": ["inventory-sort-crud", "descending"],
+  "minimum-asc": ["inventory-sort-minimum", "ascending"],
+  "minimum-desc": ["inventory-sort-minimum", "descending"],
+  "crud-excess": ["inventory-sort-difference", "descending"],
+  "events-excess": ["inventory-sort-difference", "ascending"],
+  difference: ["inventory-sort-difference", "other"],
+  activity: ["inventory-sort-events", "descending"],
+  archived: ["inventory-sort-item", "descending"],
+};
+
+function updateInventorySortHeader(sortMode) {
+  document.querySelectorAll(".inventory-table thead th[aria-sort]").forEach((header) => header.removeAttribute("aria-sort"));
+  const [headerId, direction] = inventorySortHeaders[sortMode] || [];
+  if (headerId) document.getElementById(headerId).setAttribute("aria-sort", direction);
+}
+
 function renderItems() {
+  const sortMode = $("#inventory-sort").value;
+  updateInventorySortHeader(sortMode);
   const activeItems = items.filter((item) => !item.archived_at);
   const archivedItems = items.filter((item) => item.archived_at);
   const showArchived = $("#show-archived-items").checked;
@@ -952,7 +980,6 @@ function renderItems() {
   const zeroStockOnly = $("#inventory-zero-stock-only").checked;
   const crudZeroOnly = $("#inventory-crud-zero-only").checked;
   const noMovementsOnly = $("#inventory-no-movements-only").checked;
-  const sortMode = $("#inventory-sort").value;
   const visibleItems = catalogItems.filter((item) => {
     const matchesSearch = !search || normalizeText(`${item.name} ${item.sku} ${item.location || ""}`).includes(search);
     const hasDifference = item.crud_stock !== item.event_stock;
@@ -1249,9 +1276,10 @@ async function navigateEventDetail(offset) {
 function renderEvent(event) {
   const meta = eventLabel(event);
   const date = new Date(event.occurred_at).toLocaleString("es-ES", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+  const eventContext = `${meta.label} de ${event.item_name} del ${date} UTC`;
   return `<article class="event-row">
     <span class="event-symbol ${meta.kind}">${meta.sign}</span>
-    <div class="event-main"><strong>${meta.label} <span>${escapeHtml(event.item_name)}</span> <span class="event-version" title="Versión del artículo / formato del evento">v${event.version} · f${event.schema_version}</span></strong><small>${escapeHtml(event.sku)}${event.location ? ` · ${escapeHtml(event.location)}` : ""} · ${escapeHtml(event.reason)}</small><small class="event-balance">Saldo: ${event.stock_before} → ${event.stock_after} uds.</small><small class="event-id-row">UUID ${escapeHtml(event.event_id.slice(0, 8))}… <button class="event-id-copy" type="button" data-copy-event-id="${escapeHtml(event.event_id)}" aria-label="Copiar UUID del evento">Copiar</button><button class="event-id-copy" type="button" data-copy-event-link="${escapeHtml(event.event_id)}" aria-label="Copiar enlace directo al movimiento">Enlace</button><button class="event-details-link" type="button" data-event-details="${escapeHtml(event.event_id)}">Ver detalle</button></small></div>
+    <div class="event-main"><strong>${meta.label} <span>${escapeHtml(event.item_name)}</span> <span class="event-version" title="Versión del artículo / formato del evento">v${event.version} · f${event.schema_version}</span></strong><small>${escapeHtml(event.sku)}${event.location ? ` · ${escapeHtml(event.location)}` : ""} · ${escapeHtml(event.reason)}</small><small class="event-balance">Saldo: ${event.stock_before} → ${event.stock_after} uds.</small><small class="event-id-row">UUID ${escapeHtml(event.event_id.slice(0, 8))}… <button class="event-id-copy" type="button" data-copy-event-id="${escapeHtml(event.event_id)}" aria-label="Copiar UUID del movimiento ${escapeHtml(eventContext)}">Copiar</button><button class="event-id-copy" type="button" data-copy-event-link="${escapeHtml(event.event_id)}" aria-label="Copiar enlace del movimiento ${escapeHtml(eventContext)}">Enlace</button><button class="event-details-link" type="button" data-event-details="${escapeHtml(event.event_id)}" aria-label="Ver detalle del movimiento ${escapeHtml(eventContext)}">Ver detalle</button></small></div>
     <time datetime="${escapeHtml(event.occurred_at)}" title="Fecha y hora en UTC">${date} UTC</time><strong class="event-quantity ${meta.kind}">${meta.sign}${Math.abs(event.quantity)} <small>uds.</small></strong>
   </article>`;
 }
@@ -1428,7 +1456,10 @@ async function refresh() {
   $("#data-refresh-status").classList.remove("refresh-error");
   try {
     await refreshData(requestId);
-    if (requestId === dataRefreshRequestId) setDataRefreshStatus();
+    if (requestId === dataRefreshRequestId) {
+      lastSuccessfulDataRefreshAt = Date.now();
+      setDataRefreshStatus();
+    }
   } catch (error) {
     if (requestId === dataRefreshRequestId) setDataRefreshStatus(error);
     throw error;
@@ -1436,6 +1467,15 @@ async function refresh() {
     pendingDataRefreshes = Math.max(0, pendingDataRefreshes - 1);
     updateInventoryBusyState();
   }
+}
+
+function hasPendingOperationDraft() {
+  const movementForm = $("#movement-form");
+  const correctionForm = $("#correction-form");
+  return Boolean(
+    movementForm.elements.item_id.value || movementForm.elements.quantity.value || movementForm.elements.reason.value.trim()
+    || correctionForm.elements.item_id.value || correctionForm.elements.target_stock.value || correctionForm.elements.reason.value.trim(),
+  );
 }
 
 async function refreshData(requestId) {
@@ -1680,14 +1720,6 @@ $("#item-dialog").addEventListener("cancel", (event) => {
 });
 
 window.addEventListener("beforeunload", (event) => {
-  const movementForm = $("#movement-form");
-  const correctionForm = $("#correction-form");
-  const hasMovementDraft = Boolean(
-    movementForm.elements.item_id.value || movementForm.elements.quantity.value || movementForm.elements.reason.value.trim(),
-  );
-  const hasCorrectionDraft = Boolean(
-    correctionForm.elements.item_id.value || correctionForm.elements.target_stock.value || correctionForm.elements.reason.value.trim(),
-  );
   const hasChangedNumber = (value, original) =>
     value.trim() === "" || !Number.isSafeInteger(Number(value)) || Number(value) !== original;
   const hasInventoryDraft = [...inventoryBody.querySelectorAll("input[data-item-location], input[data-crud-stock], input[data-minimum-stock]")].some((input) => {
@@ -1699,7 +1731,7 @@ window.addEventListener("beforeunload", (event) => {
     return hasChangedNumber(input.value, item.minimum_stock);
   });
   const hasItemDraft = itemFormHasDraft();
-  if (!hasMovementDraft && !hasCorrectionDraft && !hasInventoryDraft && !hasItemDraft && !countSheetImportActive) return;
+  if (!hasPendingOperationDraft() && !hasInventoryDraft && !hasItemDraft && !countSheetImportActive) return;
   event.preventDefault();
   event.returnValue = "";
 });
@@ -2784,6 +2816,13 @@ $("#refresh-data-button").addEventListener("click", async (event) => {
     manualRefreshActive = false;
     updateRefreshButtonState();
   }
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !itemsLoaded) return;
+  if (Date.now() - lastSuccessfulDataRefreshAt < DATA_REFRESH_VISIBILITY_INTERVAL_MS) return;
+  if (pendingDataRefreshes || pendingInventoryUpdates || manualRefreshActive || countSheetImportActive || hasPendingOperationDraft()) return;
+  if (document.querySelector("dialog[open]") || document.activeElement?.matches("input, textarea, select")) return;
+  void refresh().catch(() => {});
 });
 
 $("#new-item-button").addEventListener("click", () => {

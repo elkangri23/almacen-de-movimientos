@@ -70,8 +70,8 @@
 
       <div class="comparison-labels"><span>REFERENCIA CRUD <small>stock editable</small></span><span class="versus">↔</span><span>REGISTRO DE EVENTOS <small>stock derivado</small></span></div>
       <div class="inventory-table-wrap">
-        <table class="inventory-table">
-          <thead><tr><th>ARTÍCULO <span class="th-hint">editable</span></th><th>CÓDIGO <span class="th-hint">editable</span></th><th>UBICACIÓN <span class="th-hint">editable</span></th><th>CRUD <span class="th-hint">editable</span></th><th>EVENTOS <span class="th-hint">reconstruido</span></th><th>MÍNIMO <span class="th-hint">editable</span></th><th>DIFERENCIA <span class="th-hint">CRUD − eventos</span></th><th>VERSIÓN</th><th></th></tr></thead>
+        <table class="inventory-table" aria-labelledby="inventory-heading">
+          <thead><tr><th id="inventory-sort-item">ARTÍCULO <span class="th-hint">editable</span></th><th id="inventory-sort-sku">CÓDIGO <span class="th-hint">editable</span></th><th id="inventory-sort-location">UBICACIÓN <span class="th-hint">editable</span></th><th id="inventory-sort-crud">CRUD <span class="th-hint">editable</span></th><th id="inventory-sort-events">EVENTOS <span class="th-hint">reconstruido</span></th><th id="inventory-sort-minimum">MÍNIMO <span class="th-hint">editable</span></th><th id="inventory-sort-difference">DIFERENCIA <span class="th-hint">CRUD − eventos</span></th><th>VERSIÓN</th><th></th></tr></thead>
           <tbody id="inventory-body"><tr><td colspan="9" class="empty">Cargando inventario…</td></tr></tbody>
         </table>
       </div>
